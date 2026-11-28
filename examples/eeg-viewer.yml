@@ -1,0 +1,39 @@
+---
+version: 2
+title: BrainVision EEG Viewer
+summary: Open a BrainVision recording to browse EEG channels and events.
+plugins:
+  - eeg
+graph:
+  - name: recording
+    module: eeg_brainvision_source
+    device: cpu
+    runtime: native
+    provider: generic
+    config:
+      filepath: ''
+      startSeconds: 0
+      windowSeconds: 10
+      playing: false
+    meta:
+      node:
+        x: 0
+        y: 0
+        width: 250
+  - name: traces
+    module: eeg_trace_view
+    device: cpu
+    runtime: native
+    provider: generic
+    input:
+      signal: '${graph.recording.output.signal}'
+    meta:
+      node:
+        x: 360
+        y: 0
+        width: 860
+      surface_default:
+        attachedHeight: 465
+        detachedWidth: 1120
+        detachedHeight: 630
+        detached: false

@@ -1,0 +1,7 @@
+project('cyberether-eeg', 'cpp', version: '0.4.0', default_options: ['cpp_std=c++20', 'buildtype=release'])
+jetstream = dependency('jetstream', version: '=2.0.0', method: 'pkg-config')
+apple = dependency('appleframeworks', modules: ['Accelerate', 'CoreGraphics', 'CoreText', 'CoreFoundation', 'Foundation', 'Metal', 'QuartzCore'])
+plugin = shared_module('cyberether_eeg', ['src/brainvision.cc', 'src/blocks.cc', 'src/source.cc', 'src/traces.cc'],
+  dependencies: [jetstream, apple], name_prefix: '', gnu_symbol_visibility: 'hidden',
+  build_rpath: '@executable_path')
+executable('recording_smoke', 'tests/recording_smoke.cc', dependencies: [jetstream, apple])

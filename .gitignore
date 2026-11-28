@@ -1,0 +1,8 @@
+/build/
+__pycache__/
+/recordings/
+.DS_Store
+/INVESTIGATION.md
+/eeg-preview.png
+/reports/
+/research_notes/
