@@ -12,7 +12,7 @@ struct Channel {
     double microvoltsPerUnit;
 };
 struct Marker {
-    std::string label;
+    std::string label, type, description, date; // date: BrainVision YYYYMMDDhhmmssuuuuuu, if any
     uint64_t first, length, channel; // Zero-based frame. BrainVision channel 0 means all.
 };
 

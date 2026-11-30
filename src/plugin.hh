@@ -17,6 +17,7 @@ struct TraceControls {
     std::string filter = "raw";
     F64 highpassHz = 0.3, lowpassHz = 35;
     std::string notch = "off";
+    std::string events;
 };
 namespace Blocks {
 struct BrainVision : Block::Config, RecordingControls {
@@ -32,7 +33,7 @@ struct Traces : Block::Config, TraceControls {
     JST_BLOCK_DOMAIN("EEG");
     JST_BLOCK_NODE_SIZE(L);
     JST_BLOCK_PARAMS(channels, spanUV, center, waterfall, allChannels, filter, highpassHz, lowpassHz,
-                     notch);
+                     notch, events);
     JST_BLOCK_DESCRIPTION("EEG Trace View", "Stacked EEG waveforms and recording events.",
                           "Select channels in display order. Expand the view and hover for calibrated "
                           "sample values. Each row spans the configured voltage range.")
@@ -46,7 +47,7 @@ struct BrainVision : Module::Config, RecordingControls {
 struct Traces : Module::Config, TraceControls {
     JST_MODULE_TYPE(eeg_trace_view);
     JST_MODULE_PARAMS(channels, spanUV, center, waterfall, allChannels, filter, highpassHz, lowpassHz,
-                      notch);
+                      notch, events);
 };
 } // namespace Modules
 } // namespace Jetstream

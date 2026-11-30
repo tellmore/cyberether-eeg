@@ -1,5 +1,6 @@
 #include "plugin.hh"
 #include <jetstream/detail/module_impl.hh>
+#include <jetstream/flowgraph_environment.hh>
 #include <jetstream/render/base/window.hh>
 #include <jetstream/render/base/texture.hh>
 #ifdef JST_OS_MAC
@@ -11,6 +12,7 @@
 #include "brainvision.hh"
 #include "canvas.hh"
 #include "fft.hh"
+#include "events.hh"
 #include "montage.hh"
 #include <bit>
 #include <array>
@@ -19,7 +21,9 @@
 #include <numbers>
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <numeric>
+#include <optional>
 #include <sstream>
 
 namespace Jetstream::Modules {
@@ -74,7 +78,10 @@ std::vector<std::string> labelList(const Tensor &tensor, const char *key) {
 
 struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext, Scheduler::Context {
     Tensor input;
-    std::vector<std::string> names, eventNames;
+    std::vector<std::string> names, eventNames, eventTypes, eventDescriptions;
+    std::vector<EEG::Color> eventColors;
+    std::vector<bool> eventShown;
+    std::string seekKey;
     std::vector<U64> positions, lengths, eventChannels;
     std::vector<size_t> selected;
     std::vector<uint8_t> pixels;
@@ -191,6 +198,144 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         cachedFirst = first;
         cachedValid = valid;
     }
+
+    void filterEvents() {
+        eventShown = EEG::markerFilter(events, eventTypes, eventDescriptions, eventNames);
+    }
+    // An event applies to the view if it is shown, global, or on a channel in some row.
+    bool eventApplies(size_t i) const {
+        if (!eventShown[i]) {
+            return false;
+        }
+        if (!eventChannels[i]) {
+            return true;
+        }
+        for (const auto &row : rows) {
+            for (auto [c, w] : row.terms) {
+                if (c == eventChannels[i] - 1) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    std::string eventText(size_t i) const {
+        if (eventTypes[i] == "New Segment") {
+            return "Segment";
+        }
+        return eventDescriptions[i].empty() ? eventTypes[i] : eventDescriptions[i];
+    }
+    // Ask the source to move the window; it applies the request as a "Seek to" edit.
+    void requestSeek(double seconds) {
+        if (seekKey.empty() || !environment()) {
+            return;
+        }
+        const U64 serial = std::chrono::steady_clock::now().time_since_epoch().count();
+        if (environment()->set(seekKey, Parser::Map{{"seconds", F64(std::max(0.0, seconds))},
+                                                     {"serial", serial}}) == Result::SUCCESS) {
+            NotifyPendingCompute();
+        }
+    }
+    // Jump so the next/previous shown event sits 20% into the window, leaving a baseline.
+    void jumpToEvent(bool forward) {
+        const U64 first = attribute<U64>(input, "eegFirstFrame"), stride = input.shape()[1];
+        const double anchor = first + 0.2 * stride;
+        std::optional<U64> target;
+        for (size_t i = 0; i < positions.size(); ++i) {
+            if (!eventApplies(i) || eventTypes[i] == "New Segment") {
+                continue;
+            }
+            const double p = double(positions[i]);
+            if (forward && p > anchor + 0.5 && (!target || positions[i] < *target)) {
+                target = positions[i];
+            }
+            if (!forward && p < anchor - 0.5 && (!target || positions[i] > *target)) {
+                target = positions[i];
+            }
+        }
+        if (target) {
+            requestSeek((double(*target) - 0.2 * stride) / rate);
+        }
+    }
+
+    // Spans behind the traces, then onset lines and labels in two collision-free lanes.
+    void drawEventSpans(U64 first, U64 valid, U64 stride) {
+        auto ctx = context.get();
+        for (size_t i = 0; i < positions.size(); ++i) {
+            if (lengths[i] <= 1 || !eventApplies(i) || positions[i] >= first + valid ||
+                positions[i] + lengths[i] <= first) {
+                continue;
+            }
+            const auto &c = eventColors[i];
+            const double x0 = left + double(std::max(first, positions[i]) - first) * (right - left) / stride;
+            const double x1 =
+                left + double(std::min(first + valid, positions[i] + lengths[i]) - first) * (right - left) / stride;
+            ctx->fillColor(c.r, c.g, c.b, 0.10);
+            ctx->fillRect(x0, top, x1 - x0, bottom - top);
+            ctx->fillColor(c.r, c.g, c.b, 0.85);
+            ctx->fillRect(x0, top - 3, x1 - x0, 3);
+        }
+    }
+    void drawEventMarks(U64 first, U64 valid, U64 stride) {
+        auto ctx = context.get();
+        std::array<double, 2> laneEnd{-1e9, -1e9};
+        for (size_t i = 0; i < positions.size(); ++i) {
+            if (!eventApplies(i) || positions[i] >= first + valid || positions[i] + lengths[i] <= first) {
+                continue;
+            }
+            const auto &c = eventColors[i];
+            const bool onset = positions[i] >= first;
+            const double x = left + double(std::max(first, positions[i]) - first) * (right - left) / stride;
+            if (onset) {
+                ctx->strokeColor(c.r, c.g, c.b, .8);
+                line(ctx, x, top - 3, x, bottom);
+                ctx->stroke();
+            }
+            const auto text = onset ? eventText(i) : "◂ " + eventText(i);
+            const double w = ctx->textWidth(text, true);
+            const double lx = std::min(x + 3., right - w);
+            for (size_t lane = 0; lane < laneEnd.size(); ++lane) {
+                if (lx >= laneEnd[lane] + 6) {
+                    ctx->fillColor(c.r, c.g, c.b, 1);
+                    ctx->text(lx, 45 + 14 * lane, text, true);
+                    laneEnd[lane] = lx + w;
+                    break;
+                }
+            }
+        }
+    }
+    // On a waterfall time runs bottom (older) to top; mark onsets across [x0, x1] in [y0, y1].
+    void drawWaterfallEvents(U64 first, U64 valid, U64 stride, int x0, int x1, int y0, int y1, bool labels) {
+        auto ctx = context.get();
+        for (size_t i = 0; i < positions.size(); ++i) {
+            if (!eventApplies(i) || positions[i] >= first + valid || positions[i] + lengths[i] <= first) {
+                continue;
+            }
+            const auto &c = eventColors[i];
+            auto y = [&](U64 frame) { return y1 - double(frame - first) * (y1 - y0) / stride; };
+            if (lengths[i] > 1) {
+                const double ya = y(std::min(first + valid, positions[i] + lengths[i])), yb = y(std::max(first, positions[i]));
+                ctx->fillColor(c.r, c.g, c.b, .85);
+                ctx->fillRect(x0 - (labels ? 7 : 3), ya, labels ? 4 : 2, yb - ya);
+            }
+            if (positions[i] < first) {
+                continue;
+            }
+            // A solid band with a dark edge stays visible on any colour-map value.
+            ctx->fillColor(0.03, 0.05, 0.06, .8);
+            ctx->fillRect(x0, y(positions[i]) + 1, x1 - x0, 1);
+            ctx->fillColor(c.r, c.g, c.b, 1);
+            ctx->fillRect(x0, y(positions[i]) - 1, x1 - x0, 2);
+            if (labels) {
+                const auto text = eventText(i);
+                const double w = ctx->textWidth(text, true);
+                ctx->fillColor(0.055, 0.085, 0.105, .75);
+                ctx->fillRect(x1 - w - 8, y(positions[i]) - 15, w + 6, 14);
+                ctx->fillColor(c.r, c.g, c.b, 1);
+                ctx->text(x1 - w - 5, y(positions[i]) - 4, text, true);
+            }
+        }
+    }
     int gridColumns() const { return static_cast<int>(std::ceil(std::sqrt(names.size()))); }
     int gridRows() const { return (names.size() + gridColumns() - 1) / gridColumns(); }
     void clickWaterfall(double x, double y) {
@@ -237,13 +382,19 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             lengths = attribute<std::vector<U64>>(input, "eegMarkerLengths");
             eventChannels = attribute<std::vector<U64>>(input, "eegMarkerChannels");
             eventNames = labelList(input, "eegMarkerLabels");
+            eventTypes = labelList(input, "eegMarkerTypes");
+            eventDescriptions = labelList(input, "eegMarkerDescriptions");
+            seekKey = attribute<std::string>(input, "eegSeekKey");
             if (names.size() != input.shape()[0] || !frames || !std::isfinite(rate) || rate <= 0 ||
                 positions.size() != lengths.size() || positions.size() != eventChannels.size() ||
-                positions.size() != eventNames.size()) {
+                positions.size() != eventNames.size() || positions.size() != eventTypes.size() ||
+                positions.size() != eventDescriptions.size()) {
                 throw std::runtime_error("Inconsistent EEG tensor metadata.");
             }
             selected = selectChannels(names, channels);
             buildRows();
+            eventColors = EEG::markerColors(eventTypes, eventDescriptions);
+            filterEvents();
             attribute<U64>(input, "eegFirstFrame");
             attribute<U64>(input, "eegValidFrames");
         } catch (const std::exception &e) {
@@ -275,7 +426,9 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         highpassHz = candidate()->highpassHz;
         lowpassHz = candidate()->lowpassHz;
         notch = candidate()->notch;
+        events = candidate()->events;
         buildRows();
+        filterEvents();
         ++settings;
         if (waterfall != candidate()->waterfall || allChannels != candidate()->allChannels) {
             expanded = -1;
@@ -320,6 +473,11 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
         surfaceConsumeSurfaceEvents();
         for (const auto &event : surfaceConsumeInputEvents()) {
+            if (auto key = std::get_if<KeyEvent>(&event); key && key->type == KeyEventType::Press) {
+                if (key->key == KeyCode::N || key->key == KeyCode::P) {
+                    jumpToEvent(key->key == KeyCode::N);
+                }
+            }
             if (auto click = SurfaceMouseEvent(event); waterfall && click &&
                                                        click->type == MouseEventType::Click &&
                                                        click->button == MouseButton::Left) {
@@ -438,6 +596,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             return table;
         }();
         ctx->flush();
+        std::vector<std::array<int, 4>> tiles;
         for (size_t tile = 0; tile < (grid ? count : 1); ++tile) {
             int col = grid ? tile % gridColumns() : 0, row = grid ? tile / gridColumns() : 0;
             int nx = grid ? gridColumns() : 1, ny = grid ? gridRows() : 1;
@@ -453,6 +612,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             if (x1 <= x0 || y1 <= y0) {
                 continue;
             }
+            tiles.push_back({x0, x1, y0, y1});
             std::vector<size_t> xbins(x1 - x0);
             for (int x = x0; x < x1; ++x) {
                 xbins[x - x0] =
@@ -474,6 +634,10 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 }
             }
         }
+        for (const auto &t : tiles) {
+            drawWaterfallEvents(first, valid, stride, t[0], t[1], t[2], t[3], !grid);
+        }
+        ctx->fillColor(.85, .90, .92, 1);
         if (grid) {
             label(
                 ctx, left, bottom + 30,
@@ -524,6 +688,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         ctx->stroke();
         label(ctx, left, bottom + 52, "Recording time (s)");
         prepareRows(first, valid, stride);
+        drawEventSpans(first, valid, stride);
         for (size_t i = 0; i < rows.size(); ++i) {
             const auto *data = shown[i].data();
             double baseline = top + (i + .5) * rowHeight, offset = 0;
@@ -591,22 +756,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             ctx->stroke();
             ctx->restore();
         }
-        for (size_t i = 0; i < positions.size(); ++i) {
-            if (positions[i] >= first + valid ||
-                (positions[i] < first && first - positions[i] >= lengths[i])) {
-                continue;
-            }
-            if (eventChannels[i] &&
-                std::find(selected.begin(), selected.end(), eventChannels[i] - 1) == selected.end()) {
-                continue;
-            }
-            double x = left + double(std::max(first, positions[i]) - first) * (right - left) / stride;
-            ctx->strokeColor(.95, .67, .26, .8);
-            line(ctx, x, top - 8, x, bottom);
-            ctx->stroke();
-            ctx->fillColor(.99, .76, .43, 1);
-            label(ctx, std::min(x + 4., right - 125.), top - 13, eventNames[i]);
-        }
+        drawEventMarks(first, valid, stride);
         if (mouseX >= left && mouseX < right && mouseY >= top && mouseY < bottom) {
             size_t j = (mouseX - left) * stride / (right - left);
             size_t r = std::min<size_t>((mouseY - top) / rowHeight, rows.size() - 1);

@@ -91,6 +91,13 @@ int main(int argc, char** argv) try {
     ok(graph->blockReconfigure("recording", {{"startSeconds",F64{5}}}), "seek");
     compute();
     require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==5000, "seek position");
+    // Event navigation: P puts the previous event (2 s) 20% into the window, via the source.
+    surface->pushInputEvent(KeyEvent{.type=KeyEventType::Press,.key=KeyCode::P});
+    for(int i=0;i<3;++i){ ok(instance->present(),"present key"); compute(); }
+    require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==0, "previous event jump");
+    require(std::any_cast<F64>(state("recording").config.at("startSeconds"))==0, "jump updates Seek to");
+    ok(graph->blockReconfigure("recording", {{"startSeconds",F64{5}}}), "seek again");
+    compute();
     ok(graph->blockReconfigure("recording", {{"playing",true}}), "play");
     compute(); std::this_thread::sleep_for(std::chrono::milliseconds(150)); compute();
     require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))>5000, "play advances");

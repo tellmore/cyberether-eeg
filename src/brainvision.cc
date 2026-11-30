@@ -175,8 +175,8 @@ Recording::Recording(const std::filesystem::path &selected) {
             throw std::runtime_error("Invalid marker " + key);
         }
         auto label = fields[0] + (fields[1].empty() ? "" : " " + fields[1]);
-        markers.push_back(
-            {label, position - 1, std::min(std::max<uint64_t>(1, len), frames - position + 1), channel});
+        markers.push_back({label, fields[0], fields[1], fields.size() > 5 ? fields[5] : "", position - 1,
+                           std::min(std::max<uint64_t>(1, len), frames - position + 1), channel});
     }
     std::stable_sort(markers.begin(), markers.end(), [](auto &a, auto &b) { return a.first < b.first; });
 }

@@ -2,6 +2,7 @@
 //   dsp_test            run built-in checks
 //   dsp_test dump DIR   also write reference vectors for tests/dsp_reference.py (SciPy comparison)
 #include "../src/dsp.hh"
+#include "../src/events.hh"
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -74,6 +75,24 @@ int main(int argc, char **argv) {
     double diff = 0;
     for (size_t i = 0; i < width; ++i) diff = std::max(diff, std::abs(window[pad + i] - reference[first + i]));
     check(diff < 0.05, "padded window matches whole-signal filtering (max " + std::to_string(diff) + ")");
+
+    std::cout << "Events\n";
+    {
+        std::vector<std::string> types{"New Segment", "Comment", "Comment", "Comment", "Comment", "Response"};
+        std::vector<std::string> descs{"", "T0", "T2", "T0", "T1", "R  1"};
+        std::vector<std::string> labels{"New Segment", "Comment T0", "Comment T2", "Comment T0", "Comment T1", "Response R  1"};
+        auto colors = markerColors(types, descs);
+        auto same = [](Color a, Color b) { return a.r == b.r && a.g == b.g && a.b == b.b; };
+        check(same(colors[1], eventPalette()[0]), "first event kind is amber");
+        check(same(colors[1], colors[3]) && !same(colors[1], colors[2]) && !same(colors[2], colors[4]),
+              "T0/T1/T2 each get a consistent, distinct colour");
+        check(!same(colors[0], colors[1]) && near(colors[0].r, colors[0].b - .08, 1e-9), "New Segment is grey");
+        auto shown = markerFilter(" t1 , R  1", types, descs, labels);
+        check(shown == std::vector<bool>{false, false, false, false, true, true}, "filter by description, case-insensitive");
+        shown = markerFilter("Comment", types, descs, labels);
+        check(shown == std::vector<bool>{false, true, true, true, true, false}, "filter by type");
+        check(markerFilter("", types, descs, labels) == std::vector<bool>(6, true), "empty filter shows all");
+    }
 
     if (argc == 3 && std::string(argv[1]) == "dump") {
         std::string dir = argv[2];

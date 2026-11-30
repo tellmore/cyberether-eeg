@@ -1,10 +1,12 @@
 #include "brainvision.hh"
 #include "plugin.hh"
 #include <jetstream/detail/module_impl.hh>
+#include <jetstream/flowgraph_environment.hh>
 #include <jetstream/memory/axis.hh>
 #include <jetstream/registry.hh>
 #include <jetstream/runtime_context_native_cpu.hh>
 #include <jetstream/scheduler_context.hh>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 
@@ -21,6 +23,39 @@ struct RecordingSource : Module::Impl,
     Clock::time_point anchorTime;
     std::atomic<Clock::duration::rep> nextTick{0};
     bool dirty = true;
+    U64 seekSerial = 0;
+
+    // Viewers post {seconds, serial} under this key to move the window (event jumps, paging,
+    // overview clicks). Applying it as a config edit keeps "Seek to" in the UI in sync.
+    std::string seekKey() const { return "eeg-seek/" + name(); }
+    void pollSeekRequest() {
+        if (!environment() || !configChangeEnabled("startSeconds")) {
+            return;
+        }
+        Parser::Map request;
+        if (environment()->get(seekKey(), request) != Result::SUCCESS || !request.contains("serial")) {
+            return;
+        }
+        auto serial = std::any_cast<U64>(&request.at("serial"));
+        auto seconds = std::any_cast<F64>(&request.at("seconds"));
+        if (!serial || !seconds || *serial <= seekSerial) {
+            return;
+        }
+        seekSerial = *serial;
+        if (!recording) {
+            return;
+        }
+        const double target = std::clamp(*seconds, 0.0, (recording->frames - 1) / recording->rate);
+        if (target != startSeconds) {
+            requestConfigChange({{"startSeconds", target}});
+            return;
+        }
+        // Same value as the field (e.g. playback has moved on): no edit would fire, so seek here.
+        anchorFrame = seekFrame();
+        anchorTime = Clock::now();
+        dirty = true;
+        nextTick.store(0);
+    }
 
     Result define() override {
         return defineInterfaceOutput("signal");
@@ -51,7 +86,7 @@ struct RecordingSource : Module::Impl,
             width = static_cast<U64>(samples);
             JST_CHECK(output.create(DeviceType::CPU, DataType::F32, {recording->channels.size(), width}));
             JST_CHECK(SetSignalAxes(output, {.sample = Index{1}, .channel = Index{0}}));
-            Parser::Sequence labels, references, events;
+            Parser::Sequence labels, references, events, types, descriptions;
             std::vector<U64> positions, lengths, eventChannels;
             for (const auto &channel : recording->channels) {
                 labels.push_back(channel.name);
@@ -62,6 +97,8 @@ struct RecordingSource : Module::Impl,
                 lengths.push_back(marker.length);
                 eventChannels.push_back(marker.channel);
                 events.push_back(marker.label);
+                types.push_back(marker.type);
+                descriptions.push_back(marker.description);
             }
             JST_CHECK(output.setAttribute("sampleRate", static_cast<F32>(recording->rate)));
             JST_CHECK(output.setAttribute("eegRateHz", recording->rate));
@@ -75,6 +112,9 @@ struct RecordingSource : Module::Impl,
             JST_CHECK(output.setAttribute("eegMarkerFrames", positions));
             JST_CHECK(output.setAttribute("eegMarkerLengths", lengths));
             JST_CHECK(output.setAttribute("eegMarkerChannels", eventChannels));
+            JST_CHECK(output.setAttribute("eegMarkerTypes", types));
+            JST_CHECK(output.setAttribute("eegMarkerDescriptions", descriptions));
+            JST_CHECK(output.setAttribute("eegSeekKey", seekKey()));
             JST_CHECK(output.setDerivedAttribute(
                 "eegFirstFrame", [cursor = first]() -> std::any { return cursor->load(); }));
             JST_CHECK(output.setDerivedAttribute(
@@ -110,6 +150,7 @@ struct RecordingSource : Module::Impl,
         return Result::SUCCESS;
     }
     Result hasPendingCompute() override {
+        pollSeekRequest();
         auto deadline = Clock::time_point(Clock::duration(nextTick.load()));
         if (deadline <= Clock::now()) {
             return Result::SUCCESS;

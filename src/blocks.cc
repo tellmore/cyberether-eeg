@@ -23,6 +23,8 @@ struct BrainVisionBlock : Block::Impl, DynamicConfig<BrainVision> {
     }
     Result create() override {
         JST_CHECK(moduleCreate("reader", config, {}));
+        // The trace view moves the window by posting a seek; the reader applies it here.
+        JST_CHECK(moduleBindConfigEdit("reader", "startSeconds", "startSeconds"));
         return moduleExposeOutput("signal", {"reader", "signal"});
     }
 };
@@ -45,6 +47,11 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
         JST_CHECK(defineInterfaceConfig("allChannels", "All-channel grid",
                                         "In waterfall mode, show every channel. Click a tile to expand it.",
                                         {{"type", "bool"}}));
+        JST_CHECK(defineInterfaceConfig(
+            "events", "Events",
+            "Comma-separated marker types or descriptions to show, e.g. Stimulus,R  1 or T1,T2. Empty "
+            "shows all. In the view, press N or P to jump to the next or previous shown event.",
+            {{"type", "text"}}));
         JST_CHECK(defineInterfaceConfig("spanUV", "Row span",
                                         "Full vertical voltage range of each trace.",
                                         {{"type", "float"}, {"unit", "µV"}}));
