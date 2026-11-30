@@ -19,6 +19,7 @@ struct RecordingSource : Module::Impl,
     std::unique_ptr<eeg::Recording> recording;
     Tensor output;
     std::shared_ptr<std::atomic<U64>> first = std::make_shared<std::atomic<U64>>(0);
+    std::shared_ptr<std::atomic<bool>> pagingState = std::make_shared<std::atomic<bool>>(false);
     U64 width = 0, anchorFrame = 0;
     Clock::time_point anchorTime;
     std::atomic<Clock::duration::rep> nextTick{0};
@@ -125,6 +126,9 @@ struct RecordingSource : Module::Impl,
                     break;
                 }
             }
+            pagingState->store(paging);
+            JST_CHECK(output.setDerivedAttribute(
+                "eegPaging", [state = pagingState]() -> std::any { return state->load(); }));
             JST_CHECK(output.setDerivedAttribute(
                 "eegFirstFrame", [cursor = first]() -> std::any { return cursor->load(); }));
             JST_CHECK(output.setDerivedAttribute(
@@ -154,6 +158,7 @@ struct RecordingSource : Module::Impl,
         }
         if (paging != c.paging) {
             paging = c.paging;
+            pagingState->store(paging);
             startSeconds = anchorFrame / recording->rate;
             anchorFrame = seekFrame();
         }

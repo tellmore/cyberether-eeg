@@ -33,7 +33,7 @@ bundle = root / "dist/CyberEtherEEG.cep"
 bundle.parent.mkdir(exist_ok=True)
 subprocess.run(["python3", source / "examples/plugins/blueprint/tools/bundler.py",
                 "--output", bundle, "--id", "eeg", "--title", "BrainVision EEG Viewer",
-                "--version", "0.4.1", "--cyberether", "2.0.0", "--build", "macos-arm64",
+                "--version", "0.5.0", "--cyberether", "2.0.0", "--build", "macos-arm64",
                 "--library", build / "cyberether_eeg.dylib",
                 "--example", root / "examples/eeg-viewer.yml"], check=True)
 print(bundle)

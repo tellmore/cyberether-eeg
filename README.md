@@ -1,6 +1,6 @@
 # CyberEther EEG Viewer
 
-Browse BrainVision EEG recordings in **CyberEther 2.0.0** on **macOS (Apple Silicon)** and **Windows x64**. View calibrated traces, recording events, and per-channel spectral waterfalls from one shared source tree.
+Browse BrainVision EEG recordings in **CyberEther 2.0.0** on **macOS (Apple Silicon)** and **Windows x64**. View filtered or raw traces with sleep and ERP montages, coloured recording events, per-channel multitaper waterfalls, power spectra and a whole-recording spectrogram overview from one shared source tree.
 
 ## Choose your platform
 
@@ -9,7 +9,7 @@ Browse BrainVision EEG recordings in **CyberEther 2.0.0** on **macOS (Apple Sili
 | macOS, Apple Silicon | `Open EEG Viewer.command` | `dist/CyberEtherEEG.cep` |
 | Windows x64 | `Open EEG Viewer.cmd` | `dist/CyberEtherEEG-windows-x86_64.cep` |
 
-**Build status:** the Windows bundle is version **0.4.1**, tested against the installed Windows CyberEther 2.0.0 runtime. The Mac bundle is also version **0.4.1**, tested against the installed macOS CyberEther 2.0.0 runtime. Intel Macs and Windows ARM64 are not covered by these bundles.
+**Build status:** the Mac bundle is version **0.5.0**, tested against the installed macOS CyberEther 2.0.0 runtime. The 0.5.0 source passes a mingw-w64 compile check of its Windows code paths, but the Windows bundle in `dist/` is still **0.4.1** until it is rebuilt with `tools/build_windows.py` and tested with `tools/run_tests.py` on Windows. Intel Macs and Windows ARM64 are not covered by these bundles.
 
 ## Quick start
 
@@ -29,11 +29,11 @@ The [PhysioNet demo](examples/physionet/README.md) downloads one public 64-chann
 
 These views show subject 001, run 04 from PhysioNet’s EEG Motor Movement/Imagery Dataset. The screenshots capture the plot surfaces rendered by CyberEther.
 
-**Raw traces** show C3, Cz and C4 with task markers in the first ten seconds.
+**Traces** show C3, Cz and C4 in the first ten seconds with the Sleep display filter (0.3–35 Hz). Task periods are shaded by condition (T0 rest, T2 right-fist imagery) and the whole-run spectrogram overview sits above them, with the current window boxed.
 
-![Raw EEG traces for C3, Cz and C4 with task markers](examples/physionet/S001R04-traces.png)
+![Filtered EEG traces for C3, Cz and C4 with shaded task periods and a whole-run overview](examples/physionet/S001R04-traces.png)
 
-**Spectral waterfall** shows all 64 channels across the same time window. Click a tile to enlarge it.
+**Spectral waterfall** shows multitaper spectra for all 64 channels across the same time window, with band guides above each column and task onsets as coloured lines. Click a tile to enlarge it.
 
 ![Grid of 64 channel spectral waterfalls](examples/physionet/S001R04-waterfall.png)
 

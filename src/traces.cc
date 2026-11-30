@@ -1157,7 +1157,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         for (double t = std::ceil(t0 / step - 1e-9) * step; t <= t0 + duration + 1e-9; t += step) {
             const double x = timeX(t);
             line(ctx, x, top, x, bottom);
-            const auto text = jst::fmt::format("{:.{}f}", t, decimals);
+            const auto text = jst::fmt::format("{:.{}f}", std::abs(t) < 1e-9 ? 0.0 : t, decimals);
             const double w = ctx->textWidth(text);
             label(ctx, std::clamp(x - w / 2, 4.0, double(width) - w - 4), bottom + 28, text);
         }
@@ -1165,7 +1165,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         label(ctx, left, bottom + 52, "Recording time (s)");
         {
             std::string info;
-            if (first % stride == 0) {
+            if (optionalAttribute<bool>(input, "eegPaging").value_or(false) && first % stride == 0) {
                 info = jst::fmt::format("Epoch {} of {}", first / stride + 1, (frames + stride - 1) / stride);
             }
             if (clockStart) {
