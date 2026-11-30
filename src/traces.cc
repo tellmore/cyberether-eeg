@@ -2,6 +2,9 @@
 #include <jetstream/detail/module_impl.hh>
 #include <jetstream/render/base/window.hh>
 #include <jetstream/render/base/texture.hh>
+#ifdef JST_OS_MAC
+#include <jetstream/render/devices/metal/texture.hh>
+#endif
 #include <jetstream/registry.hh>
 #include <jetstream/runtime_context_native_cpu.hh>
 #include <jetstream/scheduler_context.hh>

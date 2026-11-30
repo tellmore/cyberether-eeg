@@ -9,7 +9,7 @@ Browse BrainVision EEG recordings in **CyberEther 2.0.0** on **macOS (Apple Sili
 | macOS, Apple Silicon | `Open EEG Viewer.command` | `dist/CyberEtherEEG.cep` |
 | Windows x64 | `Open EEG Viewer.cmd` | `dist/CyberEtherEEG-windows-x86_64.cep` |
 
-**Build status:** the Windows bundle is version **0.4.1**, tested against the installed Windows CyberEther 2.0.0 runtime. The existing Mac bundle remains the original **0.4.0** build. The shared source includes the 0.4.1 marker fix on both platforms, but the updated Mac source must be rebuilt and tested on a Mac before publishing a new Mac binary. Intel Macs and Windows ARM64 are not covered by these bundles.
+**Build status:** the Windows bundle is version **0.4.1**, tested against the installed Windows CyberEther 2.0.0 runtime. The Mac bundle is also version **0.4.1**, tested against the installed macOS CyberEther 2.0.0 runtime. Intel Macs and Windows ARM64 are not covered by these bundles.
 
 ## Quick start
 
@@ -87,6 +87,6 @@ for this plugin only; it is not a general CyberEther backend development SDK.
 
 Windows integration tests exercise the installed runtime and Vulkan texture capture with a synthetic recording: calibrated samples, trace colors, marker timing, a known 10 Hz spectral peak, grid expansion/restoration, seeking, play/pause, channel selection, and final-window NaN padding. The reader was also checked against a PyCorder recording with a `-1` marker channel. Personal recordings are not included.
 
-`tests/make_synthetic.py` creates the synthetic fixture; `tests/integration_smoke.cc` contains the GPU integration check. The existing `tests/recording_smoke.cc` is a Mac test tied to specific reference recordings. Mac validation of the revised source is pending.
+`tests/make_synthetic.py` creates the synthetic fixture; `tests/integration_smoke.cc` contains the GPU integration check. The existing `tests/recording_smoke.cc` is a Mac test tied to specific reference recordings. Mac validation also passed the synthetic GPU integration check and the reference-recording regression checks.
 
 The viewer retains CoreGraphics/CoreText drawing and Accelerate FFT on Mac. Windows uses GDI+ drawing and a radix-2 FFT with the same normalization. Platform-specific binaries are packaged separately.
