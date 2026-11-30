@@ -46,6 +46,18 @@ template <typename T> T attribute(const Tensor &tensor, const char *key) {
     }
     return *ptr;
 }
+template <typename T> std::optional<T> optionalAttribute(const Tensor &tensor, const char *key) {
+    auto value = tensor.attribute(key);
+    auto ptr = std::any_cast<T>(&value);
+    return ptr ? std::optional<T>(*ptr) : std::nullopt;
+}
+// Major tick spacing in seconds giving at most about eight labels across the window.
+double majorStep(double duration) {
+    for (double step : {0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0}) {
+        if (duration / step <= 8) return step;
+    }
+    return 7200;
+}
 std::vector<std::string> labelList(const Tensor &tensor, const char *key) {
     std::vector<std::string> result;
     for (const auto &label : attribute<Parser::Sequence>(tensor, key)) {
@@ -61,6 +73,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     std::vector<EEG::Color> eventColors;
     std::vector<bool> eventShown;
     std::string seekKey;
+    std::optional<double> clockStart; // wall-clock seconds of day at recording frame 0
     std::vector<U64> positions, lengths, eventChannels;
     std::vector<size_t> selected, averaged; // channels read by rows; channels in the common average
     std::vector<uint8_t> pixels;
@@ -312,6 +325,28 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
     }
 
+    // N/P: events. Left/Right and PageUp/PageDown: one window (one epoch when paging).
+    // Home/End: first and last page.
+    void handleKey(KeyCode key) {
+        const U64 first = attribute<U64>(input, "eegFirstFrame"), stride = input.shape()[1];
+        switch (key) {
+        case KeyCode::N: jumpToEvent(true); break;
+        case KeyCode::P: jumpToEvent(false); break;
+        case KeyCode::RightArrow:
+        case KeyCode::PageDown:
+            if (first + stride < frames) requestSeek(double(first + stride) / rate);
+            break;
+        case KeyCode::LeftArrow:
+        case KeyCode::PageUp: requestSeek(double(first > stride ? first - stride : 0) / rate); break;
+        case KeyCode::Home: requestSeek(0); break;
+        case KeyCode::End: requestSeek(double((frames - 1) / stride * stride) / rate); break;
+        default: break;
+        }
+    }
+    std::string clockAt(double frame) const {
+        return clockStart ? EEG::clockText(*clockStart + frame / rate) : "";
+    }
+
     // Spans behind the traces, then onset lines and labels in two collision-free lanes.
     void drawEventSpans(U64 first, U64 valid, U64 stride) {
         auto ctx = context.get();
@@ -453,6 +488,13 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             eventTypes = labelList(input, "eegMarkerTypes");
             eventDescriptions = labelList(input, "eegMarkerDescriptions");
             seekKey = attribute<std::string>(input, "eegSeekKey");
+            if (auto date = optionalAttribute<std::string>(input, "eegClockDate")) {
+                EEG::ClockDate parsed;
+                auto frame = optionalAttribute<U64>(input, "eegClockFrame");
+                if (frame && EEG::parseMarkerDate(*date, parsed)) {
+                    clockStart = parsed.secondsOfDay - double(*frame) / rate;
+                }
+            }
             if (names.size() != input.shape()[0] || !frames || !std::isfinite(rate) || rate <= 0 ||
                 positions.size() != lengths.size() || positions.size() != eventChannels.size() ||
                 positions.size() != eventNames.size() || positions.size() != eventTypes.size() ||
@@ -566,9 +608,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         surfaceConsumeSurfaceEvents();
         for (const auto &event : surfaceConsumeInputEvents()) {
             if (auto key = std::get_if<KeyEvent>(&event); key && key->type == KeyEventType::Press) {
-                if (key->key == KeyCode::N || key->key == KeyCode::P) {
-                    jumpToEvent(key->key == KeyCode::N);
-                }
+                handleKey(key->key);
             }
             if (auto click = SurfaceMouseEvent(event); display == "waterfall" && click &&
                                                        click->type == MouseEventType::Click &&
@@ -937,15 +977,40 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                   jst::fmt::format("{}  ·  {}{}{}", spanLabel(), filterLabel(), center ? "  ·  centered" : "",
                                    negativeUp ? "  ·  negative up" : ""));
         }
-        ctx->strokeColor(.18, .25, .28, 1);
-        for (int i = 0; i <= 5; ++i) {
-            double x = left + (right - left) * i / 5.0;
+        // Time grid on whole recording seconds: faint 1 s lines for short windows (one per second
+        // of a 30 s epoch), labelled majors at round steps.
+        const double t0 = first / rate, step = majorStep(duration);
+        auto timeX = [&](double t) { return left + (t - t0) / duration * (right - left); };
+        if (duration <= 60 && step >= 2) {
+            ctx->strokeColor(.13, .19, .22, 1);
+            for (double t = std::ceil(t0 - 1e-9); t <= t0 + duration + 1e-9; t += 1) {
+                line(ctx, timeX(t), top, timeX(t), bottom);
+            }
+            ctx->stroke();
+        }
+        ctx->strokeColor(.20, .28, .31, 1);
+        const int decimals = step >= 1 ? 0 : 1;
+        for (double t = std::ceil(t0 / step - 1e-9) * step; t <= t0 + duration + 1e-9; t += step) {
+            const double x = timeX(t);
             line(ctx, x, top, x, bottom);
-            label(ctx, std::min(x - 12.0, right - 46.0), bottom + 28,
-                  jst::fmt::format("{:.3f}", first / rate + duration * i / 5));
+            const auto text = jst::fmt::format("{:.{}f}", t, decimals);
+            const double w = ctx->textWidth(text);
+            label(ctx, std::clamp(x - w / 2, 4.0, double(width) - w - 4), bottom + 28, text);
         }
         ctx->stroke();
         label(ctx, left, bottom + 52, "Recording time (s)");
+        {
+            std::string info;
+            if (first % stride == 0) {
+                info = jst::fmt::format("Epoch {} of {}", first / stride + 1, (frames + stride - 1) / stride);
+            }
+            if (clockStart) {
+                info += (info.empty() ? "" : "   ·   ") + clockAt(double(first)) + " – " + clockAt(double(first + stride));
+            }
+            ctx->fillColor(.62, .68, .72, 1);
+            label(ctx, left + 220, bottom + 52, info);
+            ink();
+        }
         prepareRows(first, valid, stride);
         drawEventSpans(first, valid, stride);
         for (size_t i = 0; i < rows.size(); ++i) {
@@ -1044,10 +1109,10 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 ink();
                 label(ctx, 430, 25,
                       rowFilters[r].active()
-                          ? jst::fmt::format("{}  {:.3f} s  {:.2f} µV  (filt {:.2f})", rows[r].label,
-                                             (first + j) / rate, raw[r][j], shown[r][j])
-                          : jst::fmt::format("{}  {:.3f} s  {:.2f} µV", rows[r].label, (first + j) / rate,
-                                             raw[r][j]));
+                          ? jst::fmt::format("{}  {:.3f} s {} {:.2f} µV  (filt {:.2f})", rows[r].label,
+                                             (first + j) / rate, clockAt(double(first + j)), raw[r][j], shown[r][j])
+                          : jst::fmt::format("{}  {:.3f} s {} {:.2f} µV", rows[r].label, (first + j) / rate,
+                                             clockAt(double(first + j)), raw[r][j]));
             }
         }
     }

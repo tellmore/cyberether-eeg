@@ -128,6 +128,13 @@ int main(int argc, char **argv) {
         shown = markerFilter("Comment", types, descs, labels);
         check(shown == std::vector<bool>{false, true, true, true, true, false}, "filter by type");
         check(markerFilter("", types, descs, labels) == std::vector<bool>(6, true), "empty filter shows all");
+        ClockDate date;
+        check(parseMarkerDate("20090812161500000000", date) && date.year == 2009 && date.month == 8 &&
+                  date.day == 12 && near(date.secondsOfDay, 16 * 3600 + 15 * 60, 1e-9),
+              "BrainVision New Segment date parsed");
+        check(clockText(date.secondsOfDay + 600.4) == "16:25:00" && clockText(86399 + 2) == "00:00:01", "clock text and midnight wrap");
+        check(!parseMarkerDate("", date) && !parseMarkerDate("2009081216150", date) && !parseMarkerDate("20091312161500000000", date),
+              "malformed dates rejected");
     }
 
     std::cout << "Montage\n";

@@ -1,6 +1,8 @@
 #pragma once
 // Recording-event colouring and filtering. Platform-neutral; unit-tested in tests/dsp_test.cc.
 #include "montage.hh"
+#include <cmath>
+#include <cstdio>
 #include <map>
 #include <set>
 #include <sstream>
@@ -53,6 +55,34 @@ inline std::vector<Color> markerColors(const std::vector<std::string> &types,
         colors.push_back(palette[it->second % palette.size()]);
     }
     return colors;
+}
+
+// BrainVision marker dates are YYYYMMDDhhmmssuuuuuu (New Segment). Returns false if malformed.
+struct ClockDate {
+    int year = 0, month = 0, day = 0;
+    double secondsOfDay = 0;
+};
+inline bool parseMarkerDate(const std::string &text, ClockDate &out) {
+    if (text.size() < 14 || text.find_first_not_of("0123456789") != std::string::npos) {
+        return false;
+    }
+    auto num = [&](size_t at, size_t len) { return std::stoi(text.substr(at, len)); };
+    out.year = num(0, 4), out.month = num(4, 2), out.day = num(6, 2);
+    const int h = num(8, 2), m = num(10, 2), sec = num(12, 2);
+    const double micro = text.size() >= 20 ? std::stod(text.substr(14, 6)) * 1e-6 : 0;
+    if (out.month < 1 || out.month > 12 || out.day < 1 || out.day > 31 || h > 23 || m > 59 || sec > 60) {
+        return false;
+    }
+    out.secondsOfDay = h * 3600.0 + m * 60.0 + sec + micro;
+    return true;
+}
+// hh:mm:ss wall-clock text for seconds since midnight (wraps past midnight).
+inline std::string clockText(double secondsOfDay) {
+    long total = long(std::floor(secondsOfDay + 1e-6));
+    total = ((total % 86400) + 86400) % 86400;
+    char buffer[16];
+    std::snprintf(buffer, sizeof buffer, "%02ld:%02ld:%02ld", total / 3600, total / 60 % 60, total % 60);
+    return buffer;
 }
 
 // Comma-separated, case-insensitive tokens matched against type, description or full label.

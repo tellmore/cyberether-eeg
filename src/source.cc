@@ -70,7 +70,9 @@ struct RecordingSource : Module::Impl,
     }
     U64 seekFrame() const {
         double requested = std::round(startSeconds * recording->rate);
-        return requested >= recording->frames ? recording->frames - 1 : static_cast<U64>(requested);
+        U64 frame = requested >= recording->frames ? recording->frames - 1 : static_cast<U64>(requested);
+        // Paging snaps to the start of the containing epoch (tolerating rounding of the seconds).
+        return paging ? (frame + 1) / width * width : frame;
     }
     Result create() override {
         if (filepath.empty()) {
@@ -115,6 +117,14 @@ struct RecordingSource : Module::Impl,
             JST_CHECK(output.setAttribute("eegMarkerTypes", types));
             JST_CHECK(output.setAttribute("eegMarkerDescriptions", descriptions));
             JST_CHECK(output.setAttribute("eegSeekKey", seekKey()));
+            // Wall clock: the first New Segment marker that carries a date.
+            for (const auto &marker : recording->markers) {
+                if (marker.type == "New Segment" && !marker.date.empty()) {
+                    JST_CHECK(output.setAttribute("eegClockDate", marker.date));
+                    JST_CHECK(output.setAttribute("eegClockFrame", static_cast<U64>(marker.first)));
+                    break;
+                }
+            }
             JST_CHECK(output.setDerivedAttribute(
                 "eegFirstFrame", [cursor = first]() -> std::any { return cursor->load(); }));
             JST_CHECK(output.setDerivedAttribute(
@@ -142,6 +152,11 @@ struct RecordingSource : Module::Impl,
             startSeconds = c.startSeconds;
             anchorFrame = seekFrame();
         }
+        if (paging != c.paging) {
+            paging = c.paging;
+            startSeconds = anchorFrame / recording->rate;
+            anchorFrame = seekFrame();
+        }
         playing = c.playing;
         anchorTime = Clock::now();
         dirty = true;
@@ -166,7 +181,13 @@ struct RecordingSource : Module::Impl,
         double elapsedFrames = std::chrono::duration<double>(now - anchorTime).count() * recording->rate;
         U64 frame = anchorFrame;
         if (playing) {
-            frame += static_cast<U64>(std::min(elapsedFrames, double(last - anchorFrame)));
+            // Paging plays one whole epoch per window duration instead of scrolling.
+            double step = paging ? std::floor(elapsedFrames / double(width)) * double(width) : elapsedFrames;
+            double limit = double(last - anchorFrame);
+            if (paging) {
+                limit = std::floor(limit / double(width)) * double(width);
+            }
+            frame += static_cast<U64>(std::min(step, limit));
         }
         if (dirty || first->load() != frame) {
             try {

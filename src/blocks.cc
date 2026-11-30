@@ -19,6 +19,10 @@ struct BrainVisionBlock : Block::Impl, DynamicConfig<BrainVision> {
         JST_CHECK(defineInterfaceConfig("playing", "Play",
                                         "Advance in recording time. Turn off to hold this position.",
                                         {{"type", "bool"}}));
+        JST_CHECK(defineInterfaceConfig("paging", "Page by window",
+                                        "Snap to whole windows (epochs) and play one page at a time. "
+                                        "Set Window to 30 s for sleep scoring.",
+                                        {{"type", "bool"}}));
         return defineInterfaceOutput("signal", "EEG", "Calibrated channel-by-sample values in µV.");
     }
     Result create() override {

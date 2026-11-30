@@ -141,6 +141,26 @@ int main(int argc, char** argv) try {
     compute();
     require(std::any_cast<U64>(tensor.attribute("eegValidFrames"))==1, "last partial window");
     require(std::isnan(tensor.data<F32>()[1]), "EOF NaN padding");
+    // Paging: seeks snap to whole windows; arrow keys and End step by pages; play holds a page.
+    auto frameNow=[&]{ return std::any_cast<U64>(tensor.attribute("eegFirstFrame")); };
+    auto key=[&](KeyCode k){ surface->pushInputEvent(KeyEvent{.type=KeyEventType::Press,.key=k});
+        for(int i=0;i<3;++i){ ok(instance->present(),"present key"); compute(); } };
+    ok(graph->blockReconfigure("recording", {{"paging",true},{"startSeconds",F64{13}}}), "paging on");
+    compute();
+    require(frameNow()==10000, "paging snaps 13 s to the 10 s page");
+    key(KeyCode::RightArrow);
+    require(frameNow()==20000, "Right steps one page");
+    key(KeyCode::LeftArrow);
+    require(frameNow()==10000, "Left steps back one page");
+    key(KeyCode::End);
+    require(frameNow()==20000, "End goes to the last page");
+    key(KeyCode::Home);
+    require(frameNow()==0, "Home goes to the first page");
+    ok(graph->blockReconfigure("recording", {{"playing",true}}), "paged play");
+    compute(); std::this_thread::sleep_for(std::chrono::milliseconds(150)); compute();
+    require(frameNow()==0, "paged play holds a page until its duration passes");
+    ok(graph->blockReconfigure("recording", {{"playing",false},{"paging",false}}), "paging off");
+    compute();
     // PSD: the C3 curve (10 Hz tone) peaks at 10 Hz; plot spans x 84..1100 for 0..50 Hz.
     ok(graph->blockReconfigure("traces", {{"display",std::string("psd")},{"channels",std::string("C3,Cz")}}), "PSD view");
     ok(graph->blockReconfigure("recording", {{"startSeconds",F64{0}}}), "seek start for PSD");
