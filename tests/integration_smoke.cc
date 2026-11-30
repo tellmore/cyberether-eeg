@@ -79,7 +79,8 @@ int main(int argc, char** argv) try {
     ok(graph->blockReconfigure("traces", {{"filter",std::string("sleep")},{"notch",std::string("60")}}), "sleep preset");
     require(rowSpan(capture("-sleep"),0,4)>100, "sleep preset keeps the 10 Hz tone");
     ok(graph->blockReconfigure("traces", {{"filter",std::string("raw")},{"notch",std::string("off")}}), "raw again");
-    ok(graph->blockReconfigure("traces", {{"waterfall",true}}), "waterfall on");
+    ok(graph->blockReconfigure("traces", {{"waterfall",true}}), "legacy waterfall toggle");
+    require(std::any_cast<std::string>(state("traces").config.at("display"))=="waterfall", "legacy toggle migrates to Display");
     auto grid=capture("-grid");
     auto surface=state("traces").surfaces.at(0);
     surface->pushInputEvent(MouseEvent{.type=MouseEventType::Click,.button=MouseButton::Left,.position={.11f,.2f}});
@@ -110,7 +111,18 @@ int main(int argc, char** argv) try {
     compute();
     require(std::any_cast<U64>(tensor.attribute("eegValidFrames"))==1, "last partial window");
     require(std::isnan(tensor.data<F32>()[1]), "EOF NaN padding");
-    ok(graph->blockReconfigure("traces", {{"waterfall",false},{"channels",std::string("C4,C3")}}), "select channels");
+    // PSD: the C3 curve (10 Hz tone) peaks at 10 Hz; plot spans x 84..1100 for 0..50 Hz.
+    ok(graph->blockReconfigure("traces", {{"display",std::string("psd")},{"channels",std::string("C3,Cz")}}), "PSD view");
+    ok(graph->blockReconfigure("recording", {{"startSeconds",F64{0}}}), "seek start for PSD");
+    compute();
+    auto psd=capture("-psd");
+    int peakX=-1, peakY=10000;
+    for(int y=69;y<660;++y) for(int x=85;x<1100;++x) {
+        auto p=&psd[(y*1280+x)*4];
+        if(p[0]<160 && p[1]>175 && p[2]>165 && y<peakY) { peakY=y; peakX=x; }
+    }
+    require(std::abs(peakX-(84+1016/5))<12, "PSD peak at 10 Hz");
+    ok(graph->blockReconfigure("traces", {{"display",std::string("traces")},{"channels",std::string("C4,C3")}}), "select channels");
     capture("-eof");
     ok(instance->stop(), "stop");
     ok(instance->destroy(), "destroy");

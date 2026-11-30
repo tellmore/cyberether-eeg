@@ -3,6 +3,7 @@
 //   dsp_test dump DIR   also write reference vectors for tests/dsp_reference.py (SciPy comparison)
 #include "../src/dsp.hh"
 #include "../src/events.hh"
+#include "../src/spectral.hh"
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -76,6 +77,24 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < width; ++i) diff = std::max(diff, std::abs(window[pad + i] - reference[first + i]));
     check(diff < 0.05, "padded window matches whole-signal filtering (max " + std::to_string(diff) + ")");
 
+    std::cout << "Spectra (" <<
+#ifdef EEG_ACCELERATE_FFT
+        "Accelerate FFT"
+#else
+        "portable FFT"
+#endif
+        << ")\n";
+    std::vector<double> sine(1600);
+    for (size_t i = 0; i < sine.size(); ++i) sine[i] = 100 * std::sin(2 * std::numbers::pi * 10 * i / rate);
+    auto psd = welch(sine.data(), sine.size(), 512, rate);
+    const double binHz = rate / 512;
+    double total = 0;
+    for (double v : psd) total += v * binHz;
+    size_t peak = std::max_element(psd.begin(), psd.end()) - psd.begin();
+    check(near(peak * binHz, 10, binHz), "Welch peak at 10 Hz");
+    check(near(total, 5000, 50), "Welch power integrates to the sine variance (" + std::to_string(total) + " uV^2)");
+    check(welch(sine.data(), 100, 512, rate).empty(), "Welch needs one full segment");
+
     std::cout << "Events\n";
     {
         std::vector<std::string> types{"New Segment", "Comment", "Comment", "Comment", "Comment", "Response"};
@@ -101,6 +120,7 @@ int main(int argc, char **argv) {
         write(dir + "/sos.txt", coeffs);
         write(dir + "/input.txt", longer);
         write(dir + "/filtfilt.txt", reference);
+        write(dir + "/welch.txt", welch(longer.data(), longer.size(), 512, rate));
     }
     std::cout << (failures ? "FAILED: " + std::to_string(failures) + "\n" : std::string("PASS: dsp\n"));
     return failures ? 1 : 0;

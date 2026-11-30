@@ -7,4 +7,5 @@ plugin = shared_module('cyberether_eeg', ['src/brainvision.cc', 'src/blocks.cc',
 executable('recording_smoke', 'tests/recording_smoke.cc', dependencies: [jetstream, apple])
 executable('integration_smoke', 'tests/integration_smoke.cc', dependencies: [jetstream, apple])
 executable('snapshot', 'tests/snapshot.cc', dependencies: [jetstream, apple])
-executable('dsp_test', 'tests/dsp_test.cc')
+executable('dsp_test', 'tests/dsp_test.cc', dependencies: apple)
+executable('dsp_test_portable', 'tests/dsp_test.cc', cpp_args: '-DEEG_PORTABLE_FFT')

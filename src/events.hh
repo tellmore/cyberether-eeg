@@ -22,6 +22,15 @@ inline const std::vector<Color> &eventPalette() {
     return palette;
 }
 
+// Line colours for overlaid series (PSD curves), starting with the trace cyan.
+inline const std::vector<Color> &seriesPalette() {
+    static const std::vector<Color> palette{
+        {.43, .86, .81}, {.98, .60, .30}, {.55, .65, 1.0}, {.95, .45, .63}, {.70, .88, .38}, {.86, .62, .98},
+        {.98, .85, .35}, {.40, .78, .98}, {.98, .45, .42}, {.75, .75, .75}, {.55, .92, .62}, {.98, .70, .82},
+    };
+    return palette;
+}
+
 // One colour per event kind, in order of first appearance. A kind is the type plus description
 // (T0/T1/T2, S 1/S 2) unless a type has too many descriptions to tell apart; then the type alone.
 // New Segment markers are neutral grey.

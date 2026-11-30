@@ -31,6 +31,11 @@ struct BrainVisionBlock : Block::Impl, DynamicConfig<BrainVision> {
 struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
     std::shared_ptr<Modules::Traces> config = std::make_shared<Modules::Traces>();
     Result configure() override {
+        // Graphs saved before 0.5 used a "waterfall" toggle; it is now a Display choice.
+        if (waterfall) {
+            display = "waterfall";
+            waterfall = false;
+        }
         static_cast<TraceControls &>(*config) = *this;
         return Result::SUCCESS;
     }
@@ -41,12 +46,30 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
             "channels", "Channels",
             "Comma-separated labels in display order. Empty selects the first eight.",
             {{"type", "text"}}));
-        JST_CHECK(defineInterfaceConfig("waterfall", "Spectral waterfall",
-                                        "Show time-frequency power for the current recording window.",
-                                        {{"type", "bool"}}));
-        JST_CHECK(defineInterfaceConfig("allChannels", "All-channel grid",
-                                        "In waterfall mode, show every channel. Click a tile to expand it.",
-                                        {{"type", "bool"}}));
+        JST_CHECK(defineInterfaceConfig(
+            "display", "Display",
+            "Traces over time, a time-frequency waterfall, or averaged power spectra (PSD) of the "
+            "displayed rows over the window.",
+            {{"type", "dropdown"},
+             {"options", Parser::Sequence{
+                             Parser::Map{{"label", "Traces"}, {"value", "traces"}},
+                             Parser::Map{{"label", "Spectral waterfall"}, {"value", "waterfall"}},
+                             Parser::Map{{"label", "Power spectrum (PSD)"}, {"value", "psd"}},
+                         }}}));
+        if (candidate()->display == "waterfall") {
+            JST_CHECK(defineInterfaceConfig("allChannels", "All-channel grid",
+                                            "Show every channel. Click a tile to expand it.",
+                                            {{"type", "bool"}}));
+        }
+        if (candidate()->display != "traces") {
+            JST_CHECK(defineInterfaceConfig("maxHz", "Max frequency",
+                                            "Upper frequency of spectral displays, capped at Nyquist. "
+                                            "25 Hz covers most sleep activity.",
+                                            {{"type", "float"}, {"precision", 1}, {"unit", "Hz"}}));
+            JST_CHECK(defineInterfaceConfig("bandGuides", "Band guides",
+                                            "Mark δ 0.5–4, θ 4–8, α 8–12, σ 11–16 and β 16–30 Hz.",
+                                            {{"type", "bool"}}));
+        }
         JST_CHECK(defineInterfaceConfig(
             "events", "Events",
             "Comma-separated marker types or descriptions to show, e.g. Stimulus,R  1 or T1,T2. Empty "

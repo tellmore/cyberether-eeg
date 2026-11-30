@@ -14,6 +14,7 @@
 #include "fft.hh"
 #include "events.hh"
 #include "montage.hh"
+#include "spectral.hh"
 #include <bit>
 #include <array>
 #include <map>
@@ -93,7 +94,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     bool redraw = true;
     int expanded = -1;
     std::map<U64, std::vector<uint8_t>> spectra;
-    size_t cachedN = 0;
+    size_t cachedN = 0, cachedBins = 0;
     // Display rows: a label, a linear combination of recording channels, and a signal kind.
     struct Row {
         std::string label;
@@ -307,6 +308,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     // On a waterfall time runs bottom (older) to top; mark onsets across [x0, x1] in [y0, y1].
     void drawWaterfallEvents(U64 first, U64 valid, U64 stride, int x0, int x1, int y0, int y1, bool labels) {
         auto ctx = context.get();
+        double labelY = -1e9, labelLeft = x1; // labels at the same height continue leftwards
         for (size_t i = 0; i < positions.size(); ++i) {
             if (!eventApplies(i) || positions[i] >= first + valid || positions[i] + lengths[i] <= first) {
                 continue;
@@ -328,11 +330,14 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             ctx->fillRect(x0, y(positions[i]) - 1, x1 - x0, 2);
             if (labels) {
                 const auto text = eventText(i);
-                const double w = ctx->textWidth(text, true);
+                const double w = ctx->textWidth(text, true), ly = y(positions[i]);
+                const double end = std::abs(ly - labelY) < 15 ? labelLeft - 4 : x1;
                 ctx->fillColor(0.055, 0.085, 0.105, .75);
-                ctx->fillRect(x1 - w - 8, y(positions[i]) - 15, w + 6, 14);
+                ctx->fillRect(end - w - 8, ly - 15, w + 6, 14);
                 ctx->fillColor(c.r, c.g, c.b, 1);
-                ctx->text(x1 - w - 5, y(positions[i]) - 4, text, true);
+                ctx->text(end - w - 5, ly - 4, text, true);
+                labelY = ly;
+                labelLeft = end - w - 8;
             }
         }
     }
@@ -362,6 +367,14 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             return Result::ERROR;
         }
         const auto &c = *candidate();
+        if (c.display != "traces" && c.display != "waterfall" && c.display != "psd") {
+            JST_ERROR("[EEG] Display must be traces, waterfall or psd.");
+            return Result::ERROR;
+        }
+        if (!std::isfinite(c.maxHz) || c.maxHz <= 0) {
+            JST_ERROR("[EEG] Max frequency must be positive.");
+            return Result::ERROR;
+        }
         if (!std::isfinite(c.highpassHz) || !std::isfinite(c.lowpassHz) || c.highpassHz < 0 ||
             c.lowpassHz < 0 || (c.highpassHz > 0 && c.lowpassHz > 0 && c.highpassHz >= c.lowpassHz)) {
             JST_ERROR("[EEG] Filter cutoffs must be nonnegative, with high-pass below low-pass.");
@@ -430,11 +443,13 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         buildRows();
         filterEvents();
         ++settings;
-        if (waterfall != candidate()->waterfall || allChannels != candidate()->allChannels) {
+        if (display != candidate()->display || allChannels != candidate()->allChannels) {
             expanded = -1;
         }
         allChannels = candidate()->allChannels;
-        waterfall = candidate()->waterfall;
+        display = candidate()->display;
+        maxHz = candidate()->maxHz;
+        bandGuides = candidate()->bandGuides;
         redraw = true;
         return Result::SUCCESS;
     }
@@ -478,12 +493,12 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                     jumpToEvent(key->key == KeyCode::N);
                 }
             }
-            if (auto click = SurfaceMouseEvent(event); waterfall && click &&
+            if (auto click = SurfaceMouseEvent(event); display == "waterfall" && click &&
                                                        click->type == MouseEventType::Click &&
                                                        click->button == MouseButton::Left) {
                 clickWaterfall(click->position.x * width, click->position.y * height);
             }
-            if (auto mouse = SurfaceMouseEvent(event); mouse && !waterfall) {
+            if (auto mouse = SurfaceMouseEvent(event); mouse && display != "waterfall") {
                 mouseX = mouse->type == MouseEventType::Leave ? -1 : mouse->position.x * width;
                 mouseY = mouse->position.y * height;
                 redraw = true;
@@ -501,6 +516,121 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         redraw = false;
         context->flush();
         return texture->fill();
+    }
+
+    // Band edges as faint lines across [y0, y1]; Greek labels centred on each band at labelY.
+    void drawBandGuides(double x0, double x1, double y0, double y1, double topHz, double alpha, double labelY) {
+        auto ctx = context.get();
+        auto x = [&](double hz) { return x0 + (x1 - x0) * hz / topHz; };
+        ctx->fillColor(1, 1, 1, alpha);
+        for (double edge : EEG::bandEdges()) {
+            if (edge < topHz) {
+                ctx->fillRect(std::round(x(edge)), y0, 1, y1 - y0);
+            }
+        }
+        if (labelY < 0) {
+            return;
+        }
+        ctx->fillColor(.85, .90, .92, .95);
+        for (const auto &band : EEG::bands()) {
+            if (band.lo >= topHz) {
+                continue;
+            }
+            const double centre = band.symbol == std::string("σ") ? 13.5 : (band.lo + std::min(band.hi, topHz)) / 2;
+            const double w = context->textWidth(band.symbol, true);
+            ctx->text(x(centre) - w / 2, labelY, band.symbol, true);
+        }
+    }
+
+    // Averaged (Welch) power spectra of each displayed row over the window, raw (unfiltered).
+    void drawPsd(U64 first, U64 valid, U64 stride) {
+        auto ctx = context.get();
+        prepareRows(first, valid, stride);
+        const double topHz = std::min(maxHz, rate / 2);
+        const int px0 = left, px1 = right - 150, py0 = top, py1 = bottom;
+        const size_t n = valid >= 8 ? std::min(std::bit_ceil(size_t(std::max(8.0, 2 * rate))), std::bit_floor(size_t(valid))) : 0;
+        std::vector<std::vector<double>> db(rows.size());
+        double lo = INFINITY, hi = -INFINITY;
+        const double binHz = n ? rate / n : 1;
+        for (size_t r = 0; r < rows.size() && n; ++r) {
+            auto psd = EEG::welch(raw[r].data(), valid, n, rate);
+            for (size_t k = 0; k < psd.size() && k * binHz <= topHz; ++k) {
+                db[r].push_back(10 * std::log10(std::max(psd[k], 1e-12)));
+                if (k * binHz >= 0.5) {
+                    lo = std::min(lo, db[r].back());
+                    hi = std::max(hi, db[r].back());
+                }
+            }
+        }
+        ctx->fillColor(.85, .90, .92, 1);
+        if (!n || !std::isfinite(lo)) {
+            label(ctx, left, top + 20, "Too few samples for a spectrum");
+            return;
+        }
+        label(ctx, 430, 25,
+              jst::fmt::format("PSD · Welch, {:.2f} s Hann segments, 50% overlap · raw", n / rate));
+        lo = std::floor(lo / 10) * 10;
+        hi = std::max(lo + 20, std::ceil(hi / 10) * 10);
+        auto fx = [&](double hz) { return px0 + (px1 - px0) * hz / topHz; };
+        auto fy = [&](double level) { return py1 - (py1 - py0) * (level - lo) / (hi - lo); };
+        if (bandGuides) {
+            for (size_t b = 0; b < EEG::bands().size(); b += 2) {
+                const auto &band = EEG::bands()[b];
+                if (band.lo < topHz) {
+                    ctx->fillColor(1, 1, 1, .035);
+                    ctx->fillRect(fx(band.lo), py0, fx(std::min(band.hi, topHz)) - fx(band.lo), py1 - py0);
+                }
+            }
+            drawBandGuides(px0, px1, py0, py1, topHz, .22, py0 - 8);
+        }
+        ctx->strokeColor(.18, .25, .28, 1);
+        for (double level = lo; level <= hi + 1e-9; level += 10) {
+            line(ctx, px0, fy(level), px1, fy(level));
+        }
+        const double step = topHz <= 30 ? 5 : topHz <= 60 ? 10 : 20;
+        for (double hz = 0; hz <= topHz + 1e-9; hz += step) {
+            line(ctx, fx(hz), py0, fx(hz), py1);
+        }
+        ctx->stroke();
+        ctx->fillColor(.85, .90, .92, 1);
+        for (double level = lo; level <= hi + 1e-9; level += 10) {
+            label(ctx, 12, fy(level) + 6, jst::fmt::format("{:g}", level));
+        }
+        for (double hz = 0; hz <= topHz + 1e-9; hz += step) {
+            label(ctx, fx(hz) - 8, py1 + 28, jst::fmt::format("{:g}", hz));
+        }
+        label(ctx, px0, py1 + 52, "Frequency (Hz)");
+        label(ctx, 12, top - 22 + 0, "dB re 1 µV²/Hz");
+        ctx->save();
+        ctx->clip(px0, py0, px1 - px0, py1 - py0);
+        for (size_t r = 0; r < rows.size(); ++r) {
+            const auto &c = EEG::seriesPalette()[r % EEG::seriesPalette().size()];
+            ctx->strokeColor(c.r, c.g, c.b, .95);
+            for (size_t k = 0; k < db[r].size(); ++k) {
+                k ? ctx->lineTo(fx(k * binHz), fy(db[r][k])) : ctx->moveTo(fx(0), fy(db[r][0]));
+            }
+            ctx->stroke();
+        }
+        ctx->restore();
+        for (size_t r = 0; r < rows.size(); ++r) {
+            const auto &c = EEG::seriesPalette()[r % EEG::seriesPalette().size()];
+            ctx->fillColor(c.r, c.g, c.b, 1);
+            ctx->fillRect(px1 + 18, py0 + 6 + 22 * r, 14, 3);
+            label(ctx, px1 + 38, py0 + 14 + 22 * r, rows[r].label);
+        }
+        if (mouseX >= px0 && mouseX < px1 && mouseY >= py0 && mouseY < py1) {
+            const size_t k = std::min<size_t>(std::lround((mouseX - px0) / (px1 - px0) * topHz / binHz),
+                                              db.front().size() - 1);
+            size_t best = 0;
+            for (size_t r = 1; r < rows.size(); ++r) {
+                if (std::abs(fy(db[r][k]) - mouseY) < std::abs(fy(db[best][k]) - mouseY)) best = r;
+            }
+            ctx->strokeColor(.78, .82, .85, .7);
+            line(ctx, fx(k * binHz), py0, fx(k * binHz), py1);
+            ctx->stroke();
+            ctx->fillColor(.85, .90, .92, 1);
+            label(ctx, 960, 25, jst::fmt::format("{}  {:.2f} Hz  {:.1f} dB", rows[best].label, k * binHz, db[best][k]));
+        }
     }
 
     void drawWaterfall(U64 first, U64 valid, U64 stride) {
@@ -535,8 +665,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             taper[i] = 0.5 - 0.5 * std::cos(2 * std::numbers::pi * i / n);
             energy += taper[i] * taper[i];
         }
-        const double maxHz = std::min(50., rate / 2), binHz = rate / n;
-        const size_t bins = 1 + std::min(n / 2, size_t(std::floor(maxHz / binHz + .5)));
+        const double topHz = std::min(maxHz, rate / 2), binHz = rate / n;
+        const size_t bins = 1 + std::min(n / 2, size_t(std::floor(topHz / binHz + .5)));
         const size_t count = names.size();
         // Anchor FFTs to recording frames, so overlapping playback windows share exact rows.
         const size_t maxRows = std::clamp<size_t>((16u << 20) / (bins * count), 1, bottom - top);
@@ -549,10 +679,12 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         if (starts.empty()) {
             starts.push_back(first);
         }
-        if (cachedN != n) {
+        // Rows are laid out by FFT size and bin count; either change invalidates the cache.
+        if (cachedN != n || cachedBins != bins) {
             spectra.clear();
         }
         cachedN = n;
+        cachedBins = bins;
         std::erase_if(spectra, [&](const auto &entry) {
             return !std::binary_search(starts.begin(), starts.end(), entry.first);
         });
@@ -616,7 +748,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             std::vector<size_t> xbins(x1 - x0);
             for (int x = x0; x < x1; ++x) {
                 xbins[x - x0] =
-                    std::min(bins - 1, size_t(std::round((x - x0 + .5) / (x1 - x0) * maxHz / binHz)));
+                    std::min(bins - 1, size_t(std::round((x - x0 + .5) / (x1 - x0) * topHz / binHz)));
             }
             for (int y = y0; y < y1; ++y) {
                 double offset = (y1 - y - .5) * stride / (y1 - y0);
@@ -635,6 +767,10 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             }
         }
         for (const auto &t : tiles) {
+            if (bandGuides) {
+                drawBandGuides(t[0], t[1], t[2], t[3], topHz, grid ? .28 : .45,
+                               !grid || t[2] < top + 30 ? (grid ? top - 6 : top - 8) : -1);
+            }
             drawWaterfallEvents(first, valid, stride, t[0], t[1], t[2], t[3], !grid);
         }
         ctx->fillColor(.85, .90, .92, 1);
@@ -642,14 +778,14 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             label(
                 ctx, left, bottom + 30,
                 jst::fmt::format("Each tile: 0–{:g} Hz left to right   ·   {:.3f}–{:.3f} s bottom to top",
-                                 maxHz, first / rate, (first + stride) / rate));
+                                 topHz, first / rate, (first + stride) / rate));
             return;
         }
         auto timeY = [&](double sample) { return bottom - (bottom - top) * sample / stride; };
         ctx->fillColor(.85, .90, .92, 1);
         for (int i = 0; i <= 5; ++i) {
             label(ctx, left + (right - left) * i / 5. - 10, bottom + 28,
-                  jst::fmt::format("{:g}", maxHz * i / 5));
+                  jst::fmt::format("{:g}", topHz * i / 5));
             label(ctx, 5, timeY(stride * i / 5.) + 5,
                   jst::fmt::format("{:.2f}", (first + stride * i / 5.) / rate));
         }
@@ -671,8 +807,12 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         label(ctx, 12, 25,
               jst::fmt::format("{:.3f} – {:.3f} s    /    {:.3f} s", first / rate, (first + valid) / rate,
                                frames / rate));
-        if (waterfall) {
+        if (display == "waterfall") {
             drawWaterfall(first, valid, stride);
+            return;
+        }
+        if (display == "psd") {
+            drawPsd(first, valid, stride);
             return;
         }
         label(ctx, 530, 25,

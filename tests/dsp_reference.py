@@ -33,4 +33,9 @@ inner = slice(400, len(x) - 400)
 err = np.max(np.abs(y[inner] - ref_y[inner]))
 print(f"max filtfilt difference vs scipy sosfiltfilt (interior): {err:.2e} uV")
 assert err < 1e-3
+f, ref_psd = signal.welch(x, fs=rate, window="hann", nperseg=512, noverlap=256, detrend="constant")
+ours_psd = np.loadtxt(d / "welch.txt")
+rel = np.max(np.abs(ours_psd - ref_psd)) / np.max(ref_psd)
+print(f"max Welch PSD difference vs scipy.signal.welch: {rel:.2e} (relative to peak)")
+assert rel < 1e-4
 print("PASS: matches SciPy")

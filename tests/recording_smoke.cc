@@ -81,7 +81,7 @@ int main(int argc, char **argv) try {
     for (int i = 0; i < 10000; i++) {
         samples[i] = 100 * std::sin(2 * 3.141592653589793 * 10 * i / 1000);
     }
-    success(graph->blockReconfigure("traces", {{"waterfall", true}}), "toggle waterfall");
+    success(graph->blockReconfigure("traces", {{"display", std::string("waterfall")}}), "toggle waterfall");
     for (int i = 0; i < 4; ++i) {
         success(instance->present(), "present waterfall");
     }
@@ -131,7 +131,7 @@ int main(int argc, char **argv) try {
     for (size_t i = 0; i < rgba.size(); i += 4) {
         gridFile.write(reinterpret_cast<const char *>(rgba.data() + i), 3);
     }
-    success(graph->blockReconfigure("traces", {{"waterfall", false}}), "restore raw traces");
+    success(graph->blockReconfigure("traces", {{"display", std::string("traces")}}), "restore raw traces");
     success(graph->blockReconfigure("recording", {{"playing", true}}), "play");
     compute();
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
