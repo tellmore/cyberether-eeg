@@ -79,6 +79,27 @@ int main(int argc, char** argv) try {
     ok(graph->blockReconfigure("traces", {{"filter",std::string("sleep")},{"notch",std::string("60")}}), "sleep preset");
     require(rowSpan(capture("-sleep"),0,4)>100, "sleep preset keeps the 10 Hz tone");
     ok(graph->blockReconfigure("traces", {{"filter",std::string("raw")},{"notch",std::string("off")}}), "raw again");
+    // Montage expressions: C3-C3 is flat; C3 alone spans its row.
+    ok(graph->blockReconfigure("traces", {{"channels",std::string("C3-C3, C3, Cz-avg, O1:eog")}}), "derivations");
+    auto derived=capture("-derived");
+    require(rowSpan(derived,0,4)<8 && rowSpan(derived,1,4)>100, "bipolar self-derivation is flat");
+    // Negative up mirrors a single row about its baseline (364.5).
+    auto centroid=[&](const std::vector<U8>& px){ double sum=0; int n=0;
+        for(int y=69;y<660;++y) for(int x=300;x<303;++x){ auto p=&px[(y*1280+x)*4]; if(p[0]<160&&p[1]>175&&p[2]>165){sum+=y;++n;} }
+        return n? sum/n : 0.0; };
+    ok(graph->blockReconfigure("traces", {{"channels",std::string("C3")},{"spanUV",F64{400}}}), "one row");
+    double up=centroid(capture("-posup"));
+    ok(graph->blockReconfigure("traces", {{"negativeUp",true}}), "negative up");
+    double down=centroid(capture("-negup"));
+    require(up>0 && down>0 && std::abs(up+down-729)<6 && std::abs(up-down)>10, "negative up mirrors the trace");
+    ok(graph->blockReconfigure("traces", {{"negativeUp",false},{"spanUV",F64{200}}}), "positive up");
+    // A montage preset writes its expression into Channels; editing Channels reverts to Custom.
+    ok(graph->blockReconfigure("traces", {{"montage",std::string("frontal")}}), "frontal preset");
+    for(int i=0;i<3;++i){ compute(); ok(instance->present(),"present"); }
+    require(std::any_cast<std::string>(state("traces").config.at("channels"))=="C3-avg, Cz-avg, C4-avg", "preset fills Channels");
+    ok(graph->blockReconfigure("traces", {{"channels",std::string("C3,Cz,C4,O1")}}), "edit channels");
+    for(int i=0;i<3;++i){ compute(); ok(instance->present(),"present"); }
+    require(std::any_cast<std::string>(state("traces").config.at("montage"))=="custom", "editing reverts to Custom");
     ok(graph->blockReconfigure("traces", {{"waterfall",true}}), "legacy waterfall toggle");
     require(std::any_cast<std::string>(state("traces").config.at("display"))=="waterfall", "legacy toggle migrates to Display");
     auto grid=capture("-grid");

@@ -43,8 +43,19 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
         JST_CHECK(
             defineInterfaceInput("signal", "EEG", "Connect the signal output of BrainVision Source."));
         JST_CHECK(defineInterfaceConfig(
+            "montage", "Montage",
+            "Presets fill Channels with derivations for this recording; edit Channels to customize.",
+            {{"type", "dropdown"},
+             {"options", Parser::Sequence{
+                             Parser::Map{{"label", "Custom"}, {"value", "custom"}},
+                             Parser::Map{{"label", "AASM sleep"}, {"value", "aasm"}},
+                             Parser::Map{{"label", "10-20 subset"}, {"value", "1020"}},
+                             Parser::Map{{"label", "Frontal ERP (avg ref)"}, {"value", "frontal"}},
+                         }}}));
+        JST_CHECK(defineInterfaceConfig(
             "channels", "Channels",
-            "Comma-separated labels in display order. Empty selects the first eight.",
+            "Comma-separated rows in display order: Name, A-B (bipolar), A-avg (average reference) or "
+            "A-(B+C)/2, optionally tagged :eog, :emg, :ecg or :misc. Empty selects the first eight.",
             {{"type", "text"}}));
         JST_CHECK(defineInterfaceConfig(
             "display", "Display",
@@ -99,6 +110,15 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
         JST_CHECK(defineInterfaceConfig("spanUV", "Row span",
                                         "Full vertical voltage range of each trace.",
                                         {{"type", "float"}, {"unit", "µV"}}));
+        JST_CHECK(defineInterfaceConfig("eogSpanUV", "EOG row span",
+                                        "Vertical range of EOG rows (LOc, ROc, E1, E2 or :eog).",
+                                        {{"type", "float"}, {"unit", "µV"}}));
+        JST_CHECK(defineInterfaceConfig("emgSpanUV", "EMG row span",
+                                        "Vertical range of EMG rows (Chin, EMG or :emg).",
+                                        {{"type", "float"}, {"unit", "µV"}}));
+        JST_CHECK(defineInterfaceConfig("negativeUp", "Negative up",
+                                        "Plot negative voltage upward, as in clinical EEG and many ERP figures.",
+                                        {{"type", "bool"}}));
         JST_CHECK(defineInterfaceConfig("center", "Center traces",
                                         "Subtract each visible channel’s window median for display.",
                                         {{"type", "bool"}}));
@@ -131,7 +151,10 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
                                                   }}});
     }
     Result create() override {
-        return moduleCreate("traces", config, {{"signal", inputs().at("signal")}});
+        JST_CHECK(moduleCreate("traces", config, {{"signal", inputs().at("signal")}}));
+        // Montage presets write their derivations into Channels (and editing reverts to Custom).
+        JST_CHECK(moduleBindConfigEdit("traces", "channels", "channels"));
+        return moduleBindConfigEdit("traces", "montage", "montage");
     }
 };
 JST_REGISTER_BLOCK(BrainVisionBlock, {"eeg_brainvision_source"});

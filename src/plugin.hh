@@ -23,6 +23,9 @@ struct TraceControls {
     bool bandGuides = true;
     std::string estimator = "multitaper";
     std::string scale = "absolute";
+    std::string montage = "custom";
+    F64 eogSpanUV = 300, emgSpanUV = 100;
+    bool negativeUp = false;
 };
 namespace Blocks {
 struct BrainVision : Block::Config, RecordingControls {
@@ -39,7 +42,7 @@ struct Traces : Block::Config, TraceControls {
     JST_BLOCK_NODE_SIZE(L);
     JST_BLOCK_PARAMS(channels, spanUV, center, waterfall, allChannels, filter, highpassHz, lowpassHz,
                      notch, events, display, maxHz, bandGuides,
-                     estimator, scale);
+                     estimator, scale, montage, eogSpanUV, emgSpanUV, negativeUp);
     JST_BLOCK_DESCRIPTION("EEG Trace View", "Stacked EEG waveforms and recording events.",
                           "Select channels in display order. Expand the view and hover for calibrated "
                           "sample values. Each row spans the configured voltage range.")
@@ -54,7 +57,7 @@ struct Traces : Module::Config, TraceControls {
     JST_MODULE_TYPE(eeg_trace_view);
     JST_MODULE_PARAMS(channels, spanUV, center, waterfall, allChannels, filter, highpassHz, lowpassHz,
                       notch, events, display, maxHz, bandGuides,
-                      estimator, scale);
+                      estimator, scale, montage, eogSpanUV, emgSpanUV, negativeUp);
 };
 } // namespace Modules
 } // namespace Jetstream

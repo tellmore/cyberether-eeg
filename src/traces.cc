@@ -38,28 +38,6 @@ void line(EEG::Canvas* ctx, double x, double y, double x2, double y2) {
 void label(EEG::Canvas* ctx, double x, double y, const std::string& value) {
     ctx->text(x, y, value);
 }
-std::vector<size_t> selectChannels(const std::vector<std::string> &names, const std::string &selection) {
-    std::vector<size_t> result;
-    if (selection.empty()) {
-        result.resize(std::min<size_t>(8, names.size()));
-        std::iota(result.begin(), result.end(), 0);
-        return result;
-    }
-    std::stringstream stream(selection);
-    for (std::string item; std::getline(stream, item, ',');) {
-        auto a = item.find_first_not_of(" \t"), b = item.find_last_not_of(" \t");
-        auto query = a == item.npos ? "" : item.substr(a, b - a + 1);
-        auto it = std::find(names.begin(), names.end(), query);
-        if (it == names.end()) {
-            throw std::runtime_error("Unknown EEG channel: " + query);
-        }
-        result.push_back(it - names.begin());
-    }
-    if (result.empty() || result.size() > 24) {
-        throw std::runtime_error("Select between 1 and 24 channels per view.");
-    }
-    return result;
-}
 template <typename T> T attribute(const Tensor &tensor, const char *key) {
     auto value = tensor.attribute(key);
     auto ptr = std::any_cast<T>(&value);
@@ -84,7 +62,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     std::vector<bool> eventShown;
     std::string seekKey;
     std::vector<U64> positions, lengths, eventChannels;
-    std::vector<size_t> selected;
+    std::vector<size_t> selected, averaged; // channels read by rows; channels in the common average
     std::vector<uint8_t> pixels;
     std::shared_ptr<Render::Texture> texture;
     std::unique_ptr<EEG::Canvas> context;
@@ -120,11 +98,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 stops[i].b + (stops[i + 1].b - stops[i].b) * f};
     }
     // Display rows: a label, a linear combination of recording channels, and a signal kind.
-    struct Row {
-        std::string label;
-        std::vector<std::pair<size_t, double>> terms;
-        EEG::Kind kind;
-    };
+    using Row = EEG::RowSpec;
     std::vector<Row> rows;
     // Own reader for context around the window, so filters settle before the visible edge.
     std::unique_ptr<eeg::Recording> reader;
@@ -135,11 +109,52 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     EEG::FilterSpec customFilter() const {
         return {highpassHz, lowpassHz, notch == "50" ? 50.0 : notch == "60" ? 60.0 : 0.0};
     }
-    void buildRows() {
-        rows.clear();
-        for (size_t c : selected) {
-            rows.push_back({names[c], {{c, 1.0}}, EEG::inferKind(names[c])});
+    // Parses the Channels expression into rows and records the channels they read.
+    void buildRows(const std::string &expression) {
+        auto parsed = EEG::parseMontage(expression, names);
+        rows = std::move(parsed);
+        selected.clear();
+        for (const auto &row : rows) {
+            for (auto [c, w] : row.terms) {
+                if (std::find(selected.begin(), selected.end(), c) == selected.end()) selected.push_back(c);
+            }
         }
+        averaged.clear();
+        for (size_t c = 0; c < names.size(); ++c) {
+            if (EEG::inferKind(names[c]) == EEG::Kind::EEG) averaged.push_back(c);
+        }
+    }
+    double rowSpan(const Row &row) const {
+        return row.kind == EEG::Kind::EOG ? eogSpanUV : row.kind == EEG::Kind::EMG ? emgSpanUV : spanUV;
+    }
+    static EEG::Color kindColor(EEG::Kind kind) {
+        switch (kind) {
+        case EEG::Kind::EOG: return {.74, .62, 1.0};
+        case EEG::Kind::EMG: return {.84, .86, .40};
+        case EEG::Kind::ECG: return {.98, .55, .50};
+        case EEG::Kind::Misc: return {.70, .74, .78};
+        default: return {.43, .86, .81};
+        }
+    }
+    // "150 µV per row", or per kind when rows mix kinds: "EEG 150 · EOG 300 µV/row".
+    std::string spanLabel() const {
+        std::vector<EEG::Kind> kinds;
+        for (const auto &row : rows) {
+            if (std::find(kinds.begin(), kinds.end(), row.kind) == kinds.end()) kinds.push_back(row.kind);
+        }
+        if (kinds.size() == 1 && rowSpan(rows.front()) == spanUV) {
+            return jst::fmt::format("{:g} µV per row", spanUV);
+        }
+        std::string text;
+        for (auto k : {EEG::Kind::EEG, EEG::Kind::EOG, EEG::Kind::EMG, EEG::Kind::ECG, EEG::Kind::Misc}) {
+            if (std::find(kinds.begin(), kinds.end(), k) == kinds.end()) continue;
+            Row probe;
+            probe.kind = k;
+            std::string name = EEG::kindName(k);
+            std::transform(name.begin(), name.end(), name.begin(), [](unsigned char ch) { return char(std::toupper(ch)); });
+            text += (text.empty() ? "" : " · ") + name + jst::fmt::format(" {:g}", rowSpan(probe));
+        }
+        return text + " µV/row";
     }
     std::string filterLabel() const {
         if (filter == "raw") {
@@ -191,6 +206,20 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             }
         }
         const auto *window = input.data<F32>();
+        auto sample = [&](size_t c, size_t j) -> float {
+            return j < left ? before[c * left + j]
+                   : j < left + valid ? window[c * stride + j - left]
+                                      : after[c * right + j - left - valid];
+        };
+        std::vector<double> average;
+        if (std::any_of(rows.begin(), rows.end(), [](const Row &r) { return r.minusAverage; }) && !averaged.empty()) {
+            average.assign(left + valid + right, 0.0);
+            for (size_t j = 0; j < average.size(); ++j) {
+                double sum = 0;
+                for (size_t c : averaged) sum += sample(c, j);
+                average[j] = sum / double(averaged.size());
+            }
+        }
         shown.assign(rows.size(), {});
         raw.assign(rows.size(), {});
         for (size_t r = 0; r < rows.size(); ++r) {
@@ -199,10 +228,10 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             for (size_t j = 0; j < x.size(); ++j) {
                 double sum = 0;
                 for (auto [c, weight] : rows[r].terms) {
-                    const float v = j < left ? before[c * left + j]
-                                    : j < left + valid ? window[c * stride + j - left]
-                                                       : after[c * right + j - left - valid];
-                    sum += weight * v;
+                    sum += weight * sample(c, j);
+                }
+                if (rows[r].minusAverage && !average.empty()) {
+                    sum -= average[j];
                 }
                 // Hold the last finite value across gaps so they do not ring through the filter.
                 x[j] = std::isfinite(sum) ? (previous = sum) : previous;
@@ -386,9 +415,11 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         return defineInterfaceInput("signal");
     }
     Result validate() override {
-        if (!std::isfinite(candidate()->spanUV) || candidate()->spanUV <= 0) {
-            JST_ERROR("[EEG] Row span must be a positive voltage.");
-            return Result::ERROR;
+        for (double span : {candidate()->spanUV, candidate()->eogSpanUV, candidate()->emgSpanUV}) {
+            if (!std::isfinite(span) || span <= 0) {
+                JST_ERROR("[EEG] Row spans must be positive voltages.");
+                return Result::ERROR;
+            }
         }
         const auto &c = *candidate();
         if (c.display != "traces" && c.display != "waterfall" && c.display != "psd") {
@@ -428,8 +459,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 positions.size() != eventDescriptions.size()) {
                 throw std::runtime_error("Inconsistent EEG tensor metadata.");
             }
-            selected = selectChannels(names, channels);
-            buildRows();
+            // A preset with no channel list yet (e.g. a template) starts from its expansion.
+            buildRows(montage != "custom" && EEG::trim(channels).empty() ? EEG::presetMontage(montage, names) : channels);
             eventColors = EEG::markerColors(eventTypes, eventDescriptions);
             filterEvents();
             attribute<U64>(input, "eegFirstFrame");
@@ -450,12 +481,33 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         return Result::SUCCESS;
     }
     Result reconfigure() override {
+        const auto &next = *candidate();
+        std::string expression = next.channels;
+        // Choosing a preset writes its expression into Channels; editing Channels afterwards
+        // turns the montage back to Custom. Both go through the block so the UI shows them.
+        if (next.montage != montage && next.montage != "custom") {
+            expression = EEG::presetMontage(next.montage, names);
+            if (expression.empty()) {
+                JST_ERROR("[EEG] This recording has none of the electrodes in that montage preset.");
+                return Result::ERROR;
+            }
+            if (expression != next.channels && configChangeEnabled("channels")) {
+                requestConfigChange({{"channels", expression}});
+            }
+        } else if (next.channels != channels && next.montage != "custom" &&
+                   next.channels != EEG::presetMontage(next.montage, names) && configChangeEnabled("montage")) {
+            requestConfigChange({{"montage", std::string("custom")}});
+        }
         try {
-            selected = selectChannels(names, candidate()->channels);
+            buildRows(expression);
         } catch (const std::exception &e) {
             JST_ERROR("[EEG] {}", e.what());
             return Result::ERROR;
         }
+        montage = next.montage;
+        eogSpanUV = next.eogSpanUV;
+        emgSpanUV = next.emgSpanUV;
+        negativeUp = next.negativeUp;
         channels = candidate()->channels;
         spanUV = candidate()->spanUV;
         center = candidate()->center;
@@ -464,7 +516,6 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         lowpassHz = candidate()->lowpassHz;
         notch = candidate()->notch;
         events = candidate()->events;
-        buildRows();
         filterEvents();
         ++settings;
         if (display != candidate()->display || allChannels != candidate()->allChannels) {
@@ -822,6 +873,41 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         label(ctx, 640, bottom + 52, estimatorLabel(n));
     }
 
+    // One vertical bar per row kind in the bottom-right corner, sized to a round voltage.
+    void drawScaleBars(double rowHeight) {
+        auto ctx = context.get();
+        std::vector<EEG::Kind> kinds;
+        for (const auto &row : rows) {
+            if (std::find(kinds.begin(), kinds.end(), row.kind) == kinds.end()) kinds.push_back(row.kind);
+        }
+        double x = right - 14;
+        for (auto it = kinds.rbegin(); it != kinds.rend(); ++it) {
+            Row probe;
+            probe.kind = *it;
+            const double span = rowSpan(probe), limit = 0.8 * span;
+            double value = 1;
+            for (double decade = 1e-3; decade <= 1e6; decade *= 10) {
+                for (double m : {1.0, 2.0, 2.5, 5.0, 7.5}) {
+                    if (m * decade <= limit) value = m * decade;
+                }
+            }
+            const double h = value / span * rowHeight;
+            const auto c = kindColor(*it);
+            std::string kind = EEG::kindName(*it);
+            std::transform(kind.begin(), kind.end(), kind.begin(), [](unsigned char ch) { return char(std::toupper(ch)); });
+            const std::string text = jst::fmt::format("{:g} µV", value) + (kinds.size() > 1 ? " " + kind : "");
+            const double w = ctx->textWidth(text, true);
+            ctx->fillColor(0.055, 0.085, 0.105, .92);
+            ctx->fillRect(x - w - 12, bottom - h - 10, w + 18, h + 6);
+            ctx->fillColor(c.r, c.g, c.b, 1);
+            ctx->fillRect(x, bottom - h - 6, 2, h);
+            ctx->fillRect(x - 3, bottom - h - 6, 8, 1);
+            ctx->fillRect(x - 3, bottom - 7, 8, 1);
+            ctx->text(x - w - 6, bottom - 6 - h / 2 + 5, text, true);
+            x -= w + 26;
+        }
+    }
+
     void draw() {
         auto ctx = context.get();
         const auto stride = input.shape()[1];
@@ -844,9 +930,13 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             drawPsd(first, valid, stride);
             return;
         }
-        label(ctx, 530, 25,
-              jst::fmt::format("{:g} µV per row  ·  {}  ·  {}", spanUV, filterLabel(),
-                               center ? "centered" : "absolute"));
+        const bool hovering = mouseX >= left && mouseX < right && mouseY >= top && mouseY < bottom &&
+                              size_t((mouseX - left) * stride / (right - left)) < valid;
+        if (!hovering) {
+            label(ctx, 430, 25,
+                  jst::fmt::format("{}  ·  {}{}{}", spanLabel(), filterLabel(), center ? "  ·  centered" : "",
+                                   negativeUp ? "  ·  negative up" : ""));
+        }
         ctx->strokeColor(.18, .25, .28, 1);
         for (int i = 0; i <= 5; ++i) {
             double x = left + (right - left) * i / 5.0;
@@ -878,17 +968,26 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                     }
                 }
             }
-            ink();
-            label(ctx, 12, baseline + 5, rows[i].label);
+            const auto colour = kindColor(rows[i].kind);
+            const double span = rowSpan(rows[i]), polarity = negativeUp ? -1 : 1;
+            if (rows[i].kind == EEG::Kind::EEG) {
+                ink();
+            } else {
+                ctx->fillColor(colour.r, colour.g, colour.b, 1);
+            }
+            // Long derivation labels use the small font to stay inside the margin.
+            const bool smallLabel = ctx->textWidth(rows[i].label) > left - 12;
+            ctx->text(8, baseline + 5, rows[i].label, smallLabel);
             ctx->strokeColor(.18, .25, .28, 1);
             line(ctx, left, baseline, right, baseline);
             ctx->stroke();
             ctx->save();
             ctx->clip(left, baseline - rowHeight / 2, right - left, rowHeight);
-            ctx->strokeColor(.43, .86, .81, 1);
-            auto y = [&](float v) {
-                return baseline - std::clamp((double(v) - offset) / spanUV, -2., 2.) * rowHeight;
-            };
+            ctx->strokeColor(colour.r, colour.g, colour.b, 1);
+            // Position in row heights, positive up; |level| > 0.5 leaves the row (clipped).
+            auto level = [&](float v) { return polarity * (double(v) - offset) / span; };
+            auto y = [&](float v) { return baseline - std::clamp(level(v), -2., 2.) * rowHeight; };
+            std::vector<std::pair<double, bool>> clipped; // x, at top
             bool connected = false;
             const size_t bins = std::min<U64>(right - left, stride);
             for (size_t bin = 0; bin < bins; ++bin) {
@@ -921,12 +1020,21 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 ctx->lineTo(x, y(high));
                 ctx->lineTo(x, y(last));
                 connected = true;
+                const double a1 = level(low), a2 = level(high);
+                if (std::max(a1, a2) > .5) clipped.push_back({x, true});
+                if (std::min(a1, a2) < -.5) clipped.push_back({x, false});
             }
             ctx->stroke();
             ctx->restore();
+            // Red ticks on the row edge where the trace leaves its row.
+            ctx->fillColor(.95, .30, .30, .95);
+            for (auto [x, atTop] : clipped) {
+                ctx->fillRect(x, atTop ? baseline - rowHeight / 2 : baseline + rowHeight / 2 - 3, 2, 3);
+            }
         }
+        drawScaleBars(rowHeight);
         drawEventMarks(first, valid, stride);
-        if (mouseX >= left && mouseX < right && mouseY >= top && mouseY < bottom) {
+        if (hovering) {
             size_t j = (mouseX - left) * stride / (right - left);
             size_t r = std::min<size_t>((mouseY - top) / rowHeight, rows.size() - 1);
             if (j < valid) {
@@ -934,7 +1042,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 line(ctx, mouseX, top, mouseX, bottom);
                 ctx->stroke();
                 ink();
-                label(ctx, 890, 25,
+                label(ctx, 430, 25,
                       rowFilters[r].active()
                           ? jst::fmt::format("{}  {:.3f} s  {:.2f} µV  (filt {:.2f})", rows[r].label,
                                              (first + j) / rate, raw[r][j], shown[r][j])

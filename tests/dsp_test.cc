@@ -3,6 +3,7 @@
 //   dsp_test dump DIR   also write reference vectors for tests/dsp_reference.py (SciPy comparison)
 #include "../src/dsp.hh"
 #include "../src/events.hh"
+#include "../src/montage.hh"
 #include "../src/spectral.hh"
 #include <cstdio>
 #include <fstream>
@@ -127,6 +128,28 @@ int main(int argc, char **argv) {
         shown = markerFilter("Comment", types, descs, labels);
         check(shown == std::vector<bool>{false, true, true, true, true, false}, "filter by type");
         check(markerFilter("", types, descs, labels) == std::vector<bool>(6, true), "empty filter shows all");
+    }
+
+    std::cout << "Montage\n";
+    {
+        std::vector<std::string> names{"Fp1", "Fz", "F3", "C3", "O1", "Cz", "C4", "O2", "F4", "TP10", "LOc", "ROc", "Aux1", "EEG Fpz-Cz"};
+        auto rows = parseMontage("C3-TP10, Cz-avg, LOc-ROc, Aux1:emg, EEG Fpz-Cz, C4-(TP10+Cz)/2", names);
+        check(rows.size() == 6, "six rows parsed");
+        check(rows[0].terms.size() == 2 && rows[0].terms[1].second == -1 && rows[0].kind == Kind::EEG, "bipolar A-B");
+        check(rows[1].minusAverage && rows[1].terms.size() == 1, "A-avg uses the common average");
+        check(rows[2].kind == Kind::EOG && rows[2].label == "LOc-ROc", "EOG kind inferred from LOc");
+        check(rows[3].kind == Kind::EMG && rows[3].label == "Aux1", "tag overrides kind");
+        check(rows[4].terms.size() == 1 && rows[4].terms[0].first == 13, "names containing '-' match whole");
+        check(rows[5].terms.size() == 3 && near(rows[5].terms[2].second, -0.5, 1e-12), "linked reference (A+B)/2");
+        bool threw = false;
+        try { parseMontage("C3-XX", names); } catch (const std::exception &) { threw = true; }
+        check(threw, "unknown derivation is an error");
+        check(parseMontage("", names).size() == 8, "empty selects first eight");
+        check(presetMontage("aasm", names) == "F3-TP10, C3-TP10, O1-TP10, LOc-TP10, ROc-TP10", "AASM uses M2 backups when M1 is absent: " + presetMontage("aasm", names));
+        std::vector<std::string> physionet{"C3", "C4", "Cz", "F3", "F4", "O1", "O2", "T7", "T8", "T9", "T10", "Fz", "Pz", "FCz"};
+        check(presetMontage("aasm", physionet) == "F4-T9, C4-T9, O2-T9", "AASM with T9/T10 mastoid stand-ins: " + presetMontage("aasm", physionet));
+        check(presetMontage("frontal", physionet) == "F3-avg, Fz-avg, F4-avg, FCz-avg, C3-avg, Cz-avg, C4-avg, Pz-avg", "frontal ERP preset");
+        check(parseMontage(presetMontage("1020", physionet), physionet).size() == 11, "10-20 subset keeps the 11 available electrodes");
     }
 
     if (argc == 3 && std::string(argv[1]) == "dump") {
