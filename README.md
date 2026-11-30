@@ -1,6 +1,25 @@
-# CyberEther EEG viewer
+# CyberEther EEG Viewer
 
-Double-click **Open EEG Viewer.command** in Finder and choose a BrainVision **.vhdr** file. Keep the referenced .eeg and .vmrk files alongside the header. Google Drive may download the binary on first access. The launcher opens the recording in CyberEther 2.0.0 on Apple Silicon, loads the plugin for that session, and keeps a separate editable flowgraph per recording in `recordings/`.
+Browse BrainVision EEG recordings in **CyberEther 2.0.0** on **macOS (Apple Silicon)** and **Windows x64**. View calibrated traces, recording events, and per-channel spectral waterfalls from one shared source tree.
+
+## Choose your platform
+
+| Platform | Launcher | Plugin bundle |
+| --- | --- | --- |
+| macOS, Apple Silicon | `Open EEG Viewer.command` | `dist/CyberEtherEEG.cep` |
+| Windows x64 | `Open EEG Viewer.cmd` | `dist/CyberEtherEEG-windows-x86_64.cep` |
+
+**Build status:** the Windows bundle is version **0.4.1**, tested against the installed Windows CyberEther 2.0.0 runtime. The existing Mac bundle remains the original **0.4.0** build. The shared source includes the 0.4.1 marker fix on both platforms, but the updated Mac source must be rebuilt and tested on a Mac before publishing a new Mac binary. Intel Macs and Windows ARM64 are not covered by these bundles.
+
+## Quick start
+
+1. Install CyberEther **2.0.0** for your platform.
+2. Download/extract this project, including `dist/` and `examples/`.
+3. Install Python 3 to use the launcher. On Windows, include Tkinter (the standard Python installer normally supplies it).
+4. Double-click the launcher for your platform and choose a **`.vhdr`** file. On Windows you can also drag the header onto the `.cmd` launcher.
+5. Keep the header's referenced **`.eeg`** and **`.vmrk`** files available alongside it. Download cloud-hosted files locally before opening them.
+
+The launchers load the plugin for that session and save an editable flowgraph per recording in `recordings/`. They expect CyberEther at `/Applications/CyberEther.app` on Mac or `%LOCALAPPDATA%\CyberEther\current` on Windows. For other installation locations, register the plugin directly in CyberEther as described below.
 
 ## Try a public EEG recording
 
@@ -28,13 +47,15 @@ The recording is from Schalk (2009), EEG Motor Movement/Imagery Dataset, version
 - **Row span** sets the full voltage range of each row. **Center traces** subtracts each channel's visible median for display. The output tensor and cursor readout always use calibrated µV. Peaks outside a row are clipped visually. Amber lines mark events at their recording times.
 - To start at a particular recording from Terminal, pass its path to the launcher, for example `./"Open EEG Viewer.command" "/path/to/recording.vhdr"`.
 
-The standalone plugin is `dist/CyberEtherEEG.cep`. For persistent registration in CyberEther 2.0.0, use **CyberEther → Settings → Registry → Plugins → Add**, select the bundle, and register it. CyberEther copies the installed bundle into its plugin storage. Then open `examples/eeg-viewer.yml` or its bundled example and choose a header in **BrainVision Source**.
+For persistent registration in CyberEther 2.0.0, open **Settings → Registry → Plugins → Add** and select the bundle for your platform from the table above. CyberEther copies it into plugin storage. Open `examples/eeg-viewer.yml` or the bundled example and select a header in **BrainVision Source**. When updating a registered plugin, replace/re-register the bundle and restart CyberEther; changing the project copy alone does not update the registered copy.
 
 ## Supported data
 
-The reader handles BrainVision recordings with text headers and markers with UTF-8 channel names, multiplexed little-endian IEEE float32 recordings, and channel resolutions in µV, mV, V or nV. Output is an F32 tensor shaped `[channel, sample]` with sample and channel axes. Tensor attributes carry sample rate, names, references, marker timing and channel scope, the current zero-based frame, and valid sample count. A partial final window is padded with NaNs and the viewer leaves the unused time blank. Playback stops advancing at the last full window. Seeking can start at any frame, including the final one.
+The reader handles BrainVision recordings with text headers and markers with UTF-8 channel names, multiplexed little-endian IEEE float32 recordings, and channel resolutions in µV, mV, V or nV. PyCorder marker channel `-1` is accepted as an all-channel marker (the same scope as channel `0`). Negative positions and sizes remain invalid. Output is an F32 tensor shaped `[channel, sample]` with sample and channel axes. Tensor attributes carry sample rate, names, references, marker timing and channel scope, the current zero-based frame, and valid sample count. A partial final window is padded with NaNs and the viewer leaves the unused time blank. Playback stops advancing at the last full window. Seeking can start at any frame, including the final one.
 
-## Rebuild on Apple Silicon
+## Build from source
+
+### macOS (Apple Silicon)
 
 The released bundle targets the installed CyberEther 2.0.0 app. Building from source requires Xcode Command Line Tools, pkg-config, Meson 1.11 or newer, Ninja, glslang, spirv-cross, Python 3 and NumPy. Use matching tagged source to generate development headers and link the plugin to the app's own Jetstream library. Run from this project folder with a separate directory for upstream source and SDK build files.
 
@@ -44,4 +65,28 @@ meson setup ../CyberEther-2.0.0-sdk ../CyberEther-2.0.0 --default-library=shared
 python3 tools/build.py ../CyberEther-2.0.0 ../CyberEther-2.0.0-sdk
 ```
 
-Meson downloads the upstream build dependencies during SDK configuration. The packaging script uses the official 2.0.0 bundler. Running the packaged viewer needs only the app and macOS system frameworks.
+Meson downloads the upstream build dependencies during SDK configuration. The packaging script uses the official 2.0.0 bundler. Loading the packaged plugin needs only the app and macOS system frameworks; the `.command` launcher also requires Python 3.
+
+### Windows x64
+
+Requires CMake, MSVC C++ Build Tools with Windows SDK, Python 3, the CyberEther
+v2.0.0 source tree, and fmt 11.2.0 source. Run:
+
+```powershell
+python tools/build_windows.py C:\path\CyberEther-2.0.0 C:\path\fmt-11.2.0
+```
+
+Use `--app C:\path\CyberEther\current` for a nondefault installation.
+The script generates an import library from the installed DLL, uses the matching
+public headers and static release CRT, and packages a separate Windows bundle.
+The original Mac bundle is not overwritten. The reduced public-header config is
+for this plugin only; it is not a general CyberEther backend development SDK.
+
+
+## Validation
+
+Windows integration tests exercise the installed runtime and Vulkan texture capture with a synthetic recording: calibrated samples, trace colors, marker timing, a known 10 Hz spectral peak, grid expansion/restoration, seeking, play/pause, channel selection, and final-window NaN padding. The reader was also checked against a PyCorder recording with a `-1` marker channel. Personal recordings are not included.
+
+`tests/make_synthetic.py` creates the synthetic fixture; `tests/integration_smoke.cc` contains the GPU integration check. The existing `tests/recording_smoke.cc` is a Mac test tied to specific reference recordings. Mac validation of the revised source is pending.
+
+The viewer retains CoreGraphics/CoreText drawing and Accelerate FFT on Mac. Windows uses GDI+ drawing and a radix-2 FFT with the same normalization. Platform-specific binaries are packaged separately.

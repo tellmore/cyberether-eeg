@@ -1,17 +1,17 @@
 #include "plugin.hh"
 #include <jetstream/detail/module_impl.hh>
-#include <jetstream/render/base.hh>
+#include <jetstream/render/base/window.hh>
+#include <jetstream/render/base/texture.hh>
 #include <jetstream/registry.hh>
 #include <jetstream/runtime_context_native_cpu.hh>
 #include <jetstream/scheduler_context.hh>
-#include <Accelerate/Accelerate.h>
+#include "canvas.hh"
+#include "fft.hh"
 #include <bit>
 #include <array>
 #include <map>
 #include <cstring>
 #include <numbers>
-#include <CoreGraphics/CoreGraphics.h>
-#include <CoreText/CoreText.h>
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -21,29 +21,12 @@ namespace Jetstream::Modules {
 namespace {
 constexpr int width = 1280, height = 720, left = 84, right = 1250, top = 69, bottom = 660;
 
-void line(CGContextRef ctx, double x, double y, double x2, double y2) {
-    CGContextMoveToPoint(ctx, x, y);
-    CGContextAddLineToPoint(ctx, x2, y2);
+void line(EEG::Canvas* ctx, double x, double y, double x2, double y2) {
+    ctx->moveTo(x, y);
+    ctx->lineTo(x2, y2);
 }
-void label(CGContextRef ctx, CTFontRef font, double x, double y, const std::string &value) {
-    auto text = CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8 *>(value.data()),
-                                        value.size(), kCFStringEncodingUTF8, false);
-    if (!text) {
-        return;
-    }
-    const void *keys[] = {kCTFontAttributeName, kCTForegroundColorFromContextAttributeName};
-    const void *vals[] = {font, kCFBooleanTrue};
-    auto attrs = CFDictionaryCreate(nullptr, keys, vals, 2, &kCFTypeDictionaryKeyCallBacks,
-                                    &kCFTypeDictionaryValueCallBacks);
-    auto str = CFAttributedStringCreate(nullptr, text, attrs);
-    auto row = CTLineCreateWithAttributedString(str);
-    CGContextSetTextMatrix(ctx, CGAffineTransformMakeScale(1, -1));
-    CGContextSetTextPosition(ctx, x, y);
-    CTLineDraw(row, ctx);
-    CFRelease(row);
-    CFRelease(str);
-    CFRelease(attrs);
-    CFRelease(text);
+void label(EEG::Canvas* ctx, double x, double y, const std::string& value) {
+    ctx->text(x, y, value);
 }
 std::vector<size_t> selectChannels(const std::vector<std::string> &names, const std::string &selection) {
     std::vector<size_t> result;
@@ -91,8 +74,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     std::vector<size_t> selected;
     std::vector<uint8_t> pixels;
     std::shared_ptr<Render::Texture> texture;
-    CGContextRef context = nullptr;
-    CTFontRef font = nullptr;
+    std::unique_ptr<EEG::Canvas> context;
     double rate = 0;
     U64 frames = 0;
     double mouseX = -1, mouseY = -1;
@@ -116,14 +98,6 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         redraw = true;
     }
 
-    ~TraceView() override {
-        if (context) {
-            CGContextRelease(context);
-        }
-        if (font) {
-            CFRelease(font);
-        }
-    }
     Result define() override {
         JST_CHECK(defineTaint(Module::Taint::SURFACE));
         return defineInterfaceInput("signal");
@@ -185,18 +159,12 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             return Result::SUCCESS;
         }
         pixels.resize(width * height * 4);
-        auto space = CGColorSpaceCreateDeviceRGB();
-        context =
-            CGBitmapContextCreate(pixels.data(), width, height, 8, width * 4, space,
-                                  CGBitmapInfo(kCGImageAlphaPremultipliedLast) | kCGBitmapByteOrder32Big);
-        CGColorSpaceRelease(space);
-        font = CTFontCreateWithName(CFSTR("Helvetica"), 17, nullptr);
-        if (!context || !font) {
-            JST_ERROR("[EEG] Could not create the trace canvas.");
+        try {
+            context = std::make_unique<EEG::Canvas>(pixels.data(), width, height);
+        } catch (const std::exception& e) {
+            JST_ERROR("[EEG] {}", e.what());
             return Result::ERROR;
         }
-        CGContextTranslateCTM(context, 0, height);
-        CGContextScaleCTM(context, 1, -1);
         Render::Texture::Config config;
         config.size = {width, height};
         config.buffer = pixels.data();
@@ -242,48 +210,42 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             return Result::ERROR;
         }
         redraw = false;
+        context->flush();
         return texture->fill();
     }
 
     void drawWaterfall(U64 first, U64 valid, U64 stride) {
-        auto ctx = context;
+        auto ctx = context.get();
         const bool grid = allChannels && expanded < 0;
         const size_t channel = expanded >= 0 ? size_t(expanded) : selected.front();
-        label(ctx, font, 510, 25,
+        label(ctx, 510, 25,
               grid ? "All channels · click to expand"
                    : names[channel] + (allChannels ? " · click to return" : " · spectral power"));
         // Fixed color limits keep power comparable while seeking and changing channels.
         auto color = [&](double level) {
             double t = std::clamp((level + 20.0) / 60.0, 0.0, 1.0);
-            CGContextSetRGBFillColor(ctx, std::clamp(2 * t - 0.8, 0., 1.), std::min(1., 1.4 * t),
+            ctx->fillColor(std::clamp(2 * t - 0.8, 0., 1.), std::min(1., 1.4 * t),
                                      0.15 + 0.65 * std::sin(std::numbers::pi * t), 1);
         };
         for (int i = 0; i < 100; ++i) {
             color(-20 + 60 * i / 99.);
-            CGContextFillRect(ctx, CGRectMake(776 + i, 12, 1, 12));
+            ctx->fillRect(776 + i, 12, 1, 12);
         }
-        CGContextSetRGBFillColor(ctx, .85, .90, .92, 1);
-        label(ctx, font, 884, 25, "−20 to +40 dB re 1 µV²/Hz");
+        ctx->fillColor(.85, .90, .92, 1);
+        label(ctx, 884, 25, "−20 to +40 dB re 1 µV²/Hz");
         if (valid < 8) {
-            label(ctx, font, left, top, "Too few samples for a spectrum");
+            label(ctx, left, top, "Too few samples for a spectrum");
             return;
         }
         size_t target = std::bit_ceil(size_t(std::clamp(rate, 8., 8192.)));
         size_t n = std::min(target, std::bit_floor(size_t(valid)));
-        auto exponent = std::countr_zero(n);
-        auto plan = vDSP_create_fftsetup(exponent, kFFTRadix2);
-        if (!plan) {
-            throw std::runtime_error("Unable to initialize waterfall FFT.");
-        }
-        std::unique_ptr<std::remove_pointer_t<FFTSetup>, decltype(&vDSP_destroy_fftsetup)> owner(
-            plan, vDSP_destroy_fftsetup);
+        EEG::FFT fft(n);
         std::vector<float> taper(n), real(n), imag(n);
         double energy = 0;
         for (size_t i = 0; i < n; ++i) {
             taper[i] = 0.5 - 0.5 * std::cos(2 * std::numbers::pi * i / n);
             energy += taper[i] * taper[i];
         }
-        DSPSplitComplex fft{real.data(), imag.data()};
         const double maxHz = std::min(50., rate / 2), binHz = rate / n;
         const size_t bins = 1 + std::min(n / 2, size_t(std::floor(maxHz / binHz + .5)));
         const size_t count = names.size();
@@ -320,7 +282,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                         real[j] = (samples[j] - mean) * taper[j];
                     }
                     std::fill(imag.begin(), imag.end(), 0);
-                    vDSP_fft_zip(plan, &fft, 1, exponent, FFT_FORWARD);
+                    fft.forward(real.data(), imag.data());
                     for (size_t k = 0; k < bins; ++k) {
                         double power = (k == 0 || k == n / 2 ? 1. : 2.) *
                                        (double(real[k]) * real[k] + double(imag[k]) * imag[k]) /
@@ -344,7 +306,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             table[255] = {14, 22, 27, 255};
             return table;
         }();
-        CGContextFlush(ctx);
+        ctx->flush();
         for (size_t tile = 0; tile < (grid ? count : 1); ++tile) {
             int col = grid ? tile % columns() : 0, row = grid ? tile / columns() : 0;
             int nx = grid ? columns() : 1, ny = grid ? rows() : 1;
@@ -354,7 +316,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 y1 = top + (bottom - top) * (row + 1) / ny - (grid ? 2 : 0);
             size_t c = grid ? tile : channel;
             if (grid) {
-                label(ctx, font, x0 + 2, y0 + 16, names[c]);
+                label(ctx, x0 + 2, y0 + 16, names[c]);
                 y0 += 20;
             }
             if (x1 <= x0 || y1 <= y0) {
@@ -383,53 +345,53 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
         if (grid) {
             label(
-                ctx, font, left, bottom + 30,
+                ctx, left, bottom + 30,
                 jst::fmt::format("Each tile: 0–{:g} Hz left to right   ·   {:.3f}–{:.3f} s bottom to top",
                                  maxHz, first / rate, (first + stride) / rate));
             return;
         }
         auto timeY = [&](double sample) { return bottom - (bottom - top) * sample / stride; };
-        CGContextSetRGBFillColor(ctx, .85, .90, .92, 1);
+        ctx->fillColor(.85, .90, .92, 1);
         for (int i = 0; i <= 5; ++i) {
-            label(ctx, font, left + (right - left) * i / 5. - 10, bottom + 28,
+            label(ctx, left + (right - left) * i / 5. - 10, bottom + 28,
                   jst::fmt::format("{:g}", maxHz * i / 5));
-            label(ctx, font, 5, timeY(stride * i / 5.) + 5,
+            label(ctx, 5, timeY(stride * i / 5.) + 5,
                   jst::fmt::format("{:.2f}", (first + stride * i / 5.) / rate));
         }
-        label(ctx, font, 5, top - 22, "Time (s)");
-        label(ctx, font, left, bottom + 52, "Frequency (Hz)");
+        label(ctx, 5, top - 22, "Time (s)");
+        label(ctx, left, bottom + 52, "Frequency (Hz)");
     }
 
     void draw() {
-        auto ctx = context;
+        auto ctx = context.get();
         const auto stride = input.shape()[1];
         const U64 first = attribute<U64>(input, "eegFirstFrame");
         const U64 valid = std::min(stride, attribute<U64>(input, "eegValidFrames"));
         const double rowHeight = double(bottom - top) / selected.size();
         const double duration = stride / rate;
-        CGContextSetRGBFillColor(ctx, 0.055, 0.085, 0.105, 1);
-        CGContextFillRect(ctx, CGRectMake(0, 0, width, height));
-        auto ink = [&] { CGContextSetRGBFillColor(ctx, 0.85, 0.90, 0.92, 1); };
+        ctx->fillColor(0.055, 0.085, 0.105, 1);
+        ctx->fillRect(0, 0, width, height);
+        auto ink = [&] { ctx->fillColor(0.85, 0.90, 0.92, 1); };
         ink();
-        label(ctx, font, 12, 25,
+        label(ctx, 12, 25,
               jst::fmt::format("{:.3f} – {:.3f} s    /    {:.3f} s", first / rate, (first + valid) / rate,
                                frames / rate));
         if (waterfall) {
             drawWaterfall(first, valid, stride);
             return;
         }
-        label(ctx, font, 530, 25,
+        label(ctx, 530, 25,
               jst::fmt::format("{:g} µV per row    ·    {}", spanUV,
                                center ? "median centered" : "absolute voltage"));
-        CGContextSetRGBStrokeColor(ctx, .18, .25, .28, 1);
+        ctx->strokeColor(.18, .25, .28, 1);
         for (int i = 0; i <= 5; ++i) {
             double x = left + (right - left) * i / 5.0;
             line(ctx, x, top, x, bottom);
-            label(ctx, font, std::min(x - 12.0, right - 46.0), bottom + 28,
+            label(ctx, std::min(x - 12.0, right - 46.0), bottom + 28,
                   jst::fmt::format("{:.3f}", first / rate + duration * i / 5));
         }
-        CGContextStrokePath(ctx);
-        label(ctx, font, left, bottom + 52, "Recording time (s)");
+        ctx->stroke();
+        label(ctx, left, bottom + 52, "Recording time (s)");
         for (size_t i = 0; i < selected.size(); ++i) {
             size_t c = selected[i];
             const auto *data = input.data<F32>() + c * stride;
@@ -452,13 +414,13 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 }
             }
             ink();
-            label(ctx, font, 12, baseline + 5, names[c]);
-            CGContextSetRGBStrokeColor(ctx, .18, .25, .28, 1);
+            label(ctx, 12, baseline + 5, names[c]);
+            ctx->strokeColor(.18, .25, .28, 1);
             line(ctx, left, baseline, right, baseline);
-            CGContextStrokePath(ctx);
-            CGContextSaveGState(ctx);
-            CGContextClipToRect(ctx, CGRectMake(left, baseline - rowHeight / 2, right - left, rowHeight));
-            CGContextSetRGBStrokeColor(ctx, .43, .86, .81, 1);
+            ctx->stroke();
+            ctx->save();
+            ctx->clip(left, baseline - rowHeight / 2, right - left, rowHeight);
+            ctx->strokeColor(.43, .86, .81, 1);
             auto y = [&](float v) {
                 return baseline - std::clamp((double(v) - offset) / spanUV, -2., 2.) * rowHeight;
             };
@@ -486,17 +448,17 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                     continue;
                 }
                 if (connected) {
-                    CGContextAddLineToPoint(ctx, x, y(initial));
+                    ctx->lineTo(x, y(initial));
                 } else {
-                    CGContextMoveToPoint(ctx, x, y(initial));
+                    ctx->moveTo(x, y(initial));
                 }
-                CGContextAddLineToPoint(ctx, x, y(low));
-                CGContextAddLineToPoint(ctx, x, y(high));
-                CGContextAddLineToPoint(ctx, x, y(last));
+                ctx->lineTo(x, y(low));
+                ctx->lineTo(x, y(high));
+                ctx->lineTo(x, y(last));
                 connected = true;
             }
-            CGContextStrokePath(ctx);
-            CGContextRestoreGState(ctx);
+            ctx->stroke();
+            ctx->restore();
         }
         for (size_t i = 0; i < positions.size(); ++i) {
             if (positions[i] >= first + valid ||
@@ -508,21 +470,21 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 continue;
             }
             double x = left + double(std::max(first, positions[i]) - first) * (right - left) / stride;
-            CGContextSetRGBStrokeColor(ctx, .95, .67, .26, .8);
+            ctx->strokeColor(.95, .67, .26, .8);
             line(ctx, x, top - 8, x, bottom);
-            CGContextStrokePath(ctx);
-            CGContextSetRGBFillColor(ctx, .99, .76, .43, 1);
-            label(ctx, font, std::min(x + 4., right - 125.), top - 13, eventNames[i]);
+            ctx->stroke();
+            ctx->fillColor(.99, .76, .43, 1);
+            label(ctx, std::min(x + 4., right - 125.), top - 13, eventNames[i]);
         }
         if (mouseX >= left && mouseX < right && mouseY >= top && mouseY < bottom) {
             size_t j = (mouseX - left) * stride / (right - left);
             size_t c = selected.at((mouseY - top) / rowHeight);
             if (j < valid) {
-                CGContextSetRGBStrokeColor(ctx, .78, .82, .85, .7);
+                ctx->strokeColor(.78, .82, .85, .7);
                 line(ctx, mouseX, top, mouseX, bottom);
-                CGContextStrokePath(ctx);
+                ctx->stroke();
                 ink();
-                label(ctx, font, 890, 25,
+                label(ctx, 890, 25,
                       jst::fmt::format("{}  {:.3f} s  {:.2f} µV", names[c], (first + j) / rate,
                                        input.data<F32>()[c * stride + j]));
             }

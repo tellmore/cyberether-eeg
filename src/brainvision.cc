@@ -159,7 +159,18 @@ Recording::Recording(const std::filesystem::path &selected) {
         if (fields.size() < 5) {
             throw std::runtime_error("Incomplete marker " + key);
         }
-        auto position = integer(fields[2]), len = integer(fields[3]), channel = integer(fields[4]);
+        auto markerInteger = [&](size_t index, const char* name) {
+            try {
+                return integer(fields[index]);
+            } catch (const std::exception&) {
+                throw std::runtime_error("Invalid marker " + key + " " + name + ": " + fields[index]);
+            }
+        };
+        auto position = markerInteger(2, "position");
+        auto len = markerInteger(3, "size");
+        // Some BrainVision exporters use -1 for an unspecified/global channel.
+        // Internally 0 denotes all channels; positions and lengths remain unsigned.
+        auto channel = fields[4] == "-1" ? uint64_t{0} : markerInteger(4, "channel");
         if (!position || position > frames || channel > count) {
             throw std::runtime_error("Invalid marker " + key);
         }

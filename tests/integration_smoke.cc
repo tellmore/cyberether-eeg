@@ -1,0 +1,93 @@
+// Synthetic data only. Tests the installed runtime and real GPU texture capture.
+#include <jetstream/instance.hh>
+#include <jetstream/plugin.hh>
+#include <jetstream/flowgraph_view.hh>
+#include <jetstream/module_surface.hh>
+#include <chrono>
+#include <cmath>
+#include <fstream>
+#include <iostream>
+#include <thread>
+using namespace Jetstream;
+void require(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
+void ok(Result r, const char* message) { require(r == Result::SUCCESS || r == Result::RELOAD, message); }
+int main(int argc, char** argv) try {
+    require(argc == 5, "Usage: integration_smoke bundle graph synthetic.vhdr capture-prefix");
+    ok(Plugin::Load(argv[1]), "load plugin");
+    auto instance = std::make_shared<Instance>();
+#ifdef _WIN32
+    constexpr auto device = DeviceType::Vulkan;
+#else
+    constexpr auto device = DeviceType::Metal;
+#endif
+    ok(instance->create({.device=device, .headless=true}), "create GPU instance");
+    std::shared_ptr<Flowgraph> graph;
+    ok(instance->flowgraphCreate("eegtest", {}, graph), "create graph");
+    ok(graph->importFromFile(argv[2]), "import graph");
+    ok(graph->blockReconfigure("recording", {{"filepath", std::string(argv[3])}}), "open synthetic recording");
+    ok(instance->start(), "start instance");
+    auto compute = [&] { for (int i=0;i<3;++i) ok(graph->compute(), "compute"); };
+    auto state = [&](const char* name) {
+        Flowgraph::View::BlockData block;
+        ok(graph->view().block(name, block), "read block");
+        if (block.state != Block::State::Created) throw std::runtime_error(block.diagnostic);
+        return block;
+    };
+    compute();
+    auto tensor = state("recording").outputs.at("signal").tensor;
+    require(tensor.shape() == Shape{4,10000}, "tensor dimensions");
+    require(std::any_cast<U64>(tensor.attribute("eegFrames")) == 30000, "recording duration");
+    require(std::abs(tensor.data<F32>()[25]-100.f) < .001, "calibrated 10Hz tone");
+    auto capture = [&](const char* suffix) {
+        for(int i=0;i<4;++i) ok(instance->present(), "present");
+        auto texture = state("traces").surfaces.at(0)->manifests().at(0).surface;
+        Extent2D<U64> size;
+        std::vector<U8> pixels;
+        ok(graph->view().capture(texture,size,pixels), "capture GPU texture");
+        require(size.x==1280 && size.y==720 && pixels.size()==1280*720*4, "capture dimensions");
+        std::ofstream f(std::string(argv[4])+suffix+".ppm",std::ios::binary);
+        f << "P6\n1280 720\n255\n";
+        for(size_t i=0;i<pixels.size();i+=4) f.write(reinterpret_cast<char*>(pixels.data()+i),3);
+        return pixels;
+    };
+    auto pixels=capture("-traces");
+    size_t cyan=0, amber=0;
+    for(size_t i=0;i<pixels.size();i+=4) {
+        if(pixels[i]<160 && pixels[i+1]>175 && pixels[i+2]>165) ++cyan;
+    }
+    for(int y=70;y<660;++y) for(int x=315;x<320;++x) {
+        auto p=&pixels[(y*1280+x)*4];
+        if(p[0]>100 && p[0]>p[1] && p[1]>p[2]) ++amber;
+    }
+    require(cyan>1000, "visible cyan waveforms");
+    require(amber>400, "event marker at 2 seconds");
+    ok(graph->blockReconfigure("traces", {{"waterfall",true}}), "waterfall on");
+    auto grid=capture("-grid");
+    auto surface=state("traces").surfaces.at(0);
+    surface->pushInputEvent(MouseEvent{.type=MouseEventType::Click,.button=MouseButton::Left,.position={.11f,.2f}});
+    pixels=capture("-spectrum");
+    auto green=[&](int hz){ return pixels[(360*1280+84+(1250-84)*hz/50)*4+1]; };
+    require(green(10)>210 && green(30)<80, "spectral peak at 10Hz");
+    surface->pushInputEvent(MouseEvent{.type=MouseEventType::Click,.button=MouseButton::Left,.position={.5f,.5f}});
+    require(capture("-grid-restored")==grid, "expand and restore grid");
+    ok(graph->blockReconfigure("recording", {{"startSeconds",F64{5}}}), "seek");
+    compute();
+    require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==5000, "seek position");
+    ok(graph->blockReconfigure("recording", {{"playing",true}}), "play");
+    compute(); std::this_thread::sleep_for(std::chrono::milliseconds(150)); compute();
+    require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))>5000, "play advances");
+    ok(graph->blockReconfigure("recording", {{"playing",false}}), "pause");
+    compute();
+    auto paused=std::any_cast<U64>(tensor.attribute("eegFirstFrame"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(150)); compute();
+    require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==paused, "pause holds");
+    ok(graph->blockReconfigure("recording", {{"startSeconds",F64{29.999}}}), "seek last sample");
+    compute();
+    require(std::any_cast<U64>(tensor.attribute("eegValidFrames"))==1, "last partial window");
+    require(std::isnan(tensor.data<F32>()[1]), "EOF NaN padding");
+    ok(graph->blockReconfigure("traces", {{"waterfall",false},{"channels",std::string("C4,C3")}}), "select channels");
+    capture("-eof");
+    ok(instance->stop(), "stop");
+    ok(instance->destroy(), "destroy");
+    std::cout << "PASS: plugin, calibration, traces, event timing, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF.\n";
+} catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
