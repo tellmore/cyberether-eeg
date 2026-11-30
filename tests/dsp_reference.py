@@ -38,4 +38,11 @@ ours_psd = np.loadtxt(d / "welch.txt")
 rel = np.max(np.abs(ours_psd - ref_psd)) / np.max(ref_psd)
 print(f"max Welch PSD difference vs scipy.signal.welch: {rel:.2e} (relative to peak)")
 assert rel < 1e-4
+for n in (256, 1024):
+    ours_t = np.loadtxt(d / f"dpss{n}.txt").reshape(3, n)
+    ref_t = signal.windows.dpss(n, 2.0, Kmax=3)
+    err = max(np.max(np.abs(np.abs(o) - np.abs(r))) for o, r in zip(ours_t, ref_t))
+    sign = all(np.dot(o, r) > 0 for o, r in zip(ours_t, ref_t))
+    print(f"max DPSS difference vs scipy (n={n}, NW=2, K=3): {err:.2e}; same signs: {sign}")
+    assert err < 1e-5 and sign
 print("PASS: matches SciPy")

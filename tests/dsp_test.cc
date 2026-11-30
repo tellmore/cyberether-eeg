@@ -94,6 +94,22 @@ int main(int argc, char **argv) {
     check(near(peak * binHz, 10, binHz), "Welch peak at 10 Hz");
     check(near(total, 5000, 50), "Welch power integrates to the sine variance (" + std::to_string(total) + " uV^2)");
     check(welch(sine.data(), 100, 512, rate).empty(), "Welch needs one full segment");
+    auto tapers = dpss(256, 2.0, 3);
+    double e0 = 0, cross = 0;
+    for (size_t i = 0; i < 256; ++i) { e0 += double(tapers[0][i]) * tapers[0][i]; cross += double(tapers[0][i]) * tapers[1][i]; }
+    check(tapers.size() == 3 && near(e0, 1, 1e-5) && std::abs(cross) < 1e-5, "DPSS tapers are orthonormal");
+    check(tapers[0][128] > tapers[0][10] && near(tapers[0][100], tapers[0][155], 1e-5), "first DPSS taper is symmetric and peaked");
+    std::vector<float> sinef(sine.begin(), sine.end());
+    for (auto method : {RowEstimator::Method::Hann, RowEstimator::Method::Welch, RowEstimator::Method::Multitaper}) {
+        RowEstimator estimate(method, 256);
+        auto row = estimate(sinef.data(), rate);
+        double power = 0;
+        for (double v : row) power += v * estimate.binHz(rate);
+        size_t top = std::max_element(row.begin(), row.end()) - row.begin();
+        check(near(top * estimate.binHz(rate), 10, estimate.binHz(rate)) && near(power, 5000, 400),
+              std::string("row estimator ") + (method == RowEstimator::Method::Hann ? "Hann" : method == RowEstimator::Method::Welch ? "Welch" : "multitaper") +
+                  ": 10 Hz peak, power " + std::to_string(power));
+    }
 
     std::cout << "Events\n";
     {
@@ -121,6 +137,11 @@ int main(int argc, char **argv) {
         write(dir + "/input.txt", longer);
         write(dir + "/filtfilt.txt", reference);
         write(dir + "/welch.txt", welch(longer.data(), longer.size(), 512, rate));
+        for (size_t n : {256, 1024}) {
+            std::vector<double> flat;
+            for (auto &t : dpss(n, 2.0, 3)) flat.insert(flat.end(), t.begin(), t.end());
+            write(dir + "/dpss" + std::to_string(n) + ".txt", flat);
+        }
     }
     std::cout << (failures ? "FAILED: " + std::to_string(failures) + "\n" : std::string("PASS: dsp\n"));
     return failures ? 1 : 0;

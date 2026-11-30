@@ -93,8 +93,32 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     double mouseX = -1, mouseY = -1;
     bool redraw = true;
     int expanded = -1;
-    std::map<U64, std::vector<uint8_t>> spectra;
+    std::map<U64, std::vector<float>> spectra; // per row start: dB for [channel][bin]
     size_t cachedN = 0, cachedBins = 0;
+    std::unique_ptr<EEG::RowEstimator> rowEstimator;
+    EEG::RowEstimator::Method cachedMethod = EEG::RowEstimator::Method::Multitaper;
+
+    std::string estimatorLabel(size_t n) const {
+        const double seconds = n / rate;
+        switch (EEG::RowEstimator::parse(estimator)) {
+        case EEG::RowEstimator::Method::Hann: return jst::fmt::format("Hann, {:.2f} s", seconds);
+        case EEG::RowEstimator::Method::Welch: return jst::fmt::format("Welch 3 × {:.2f} s", seconds / 2);
+        default: return jst::fmt::format("multitaper NW 2, 3 tapers, {:.2f} s", seconds);
+        }
+    }
+    // Sequential ramp for absolute power; diverging blue–dark–amber for relative power.
+    static EEG::Color waterfallColor(double t, bool diverging) {
+        if (!diverging) {
+            return {std::clamp(2 * t - .8, 0., 1.), std::min(1., 1.4 * t), .15 + .65 * std::sin(std::numbers::pi * t)};
+        }
+        static const std::array<EEG::Color, 5> stops{{
+            {.30, .65, 1.0}, {.12, .32, .62}, {.07, .09, .12}, {.78, .30, .22}, {1.0, .82, .35}}};
+        const double x = std::clamp(t, 0., 1.) * 4;
+        const size_t i = std::min<size_t>(3, size_t(x));
+        const double f = x - double(i);
+        return {stops[i].r + (stops[i + 1].r - stops[i].r) * f, stops[i].g + (stops[i + 1].g - stops[i].g) * f,
+                stops[i].b + (stops[i + 1].b - stops[i].b) * f};
+    }
     // Display rows: a label, a linear combination of recording channels, and a signal kind.
     struct Row {
         std::string label;
@@ -449,6 +473,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         allChannels = candidate()->allChannels;
         display = candidate()->display;
         maxHz = candidate()->maxHz;
+        estimator = candidate()->estimator;
+        scale = candidate()->scale;
         bandGuides = candidate()->bandGuides;
         redraw = true;
         return Result::SUCCESS;
@@ -640,36 +666,31 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         label(ctx, 510, 25,
               grid ? "All channels · click to expand"
                    : names[channel] + (allChannels ? " · click to return" : " · spectral power"));
-        // Fixed color limits keep power comparable while seeking and changing channels.
-        auto color = [&](double level) {
-            double t = std::clamp((level + 20.0) / 60.0, 0.0, 1.0);
-            ctx->fillColor(std::clamp(2 * t - 0.8, 0., 1.), std::min(1., 1.4 * t),
-                                     0.15 + 0.65 * std::sin(std::numbers::pi * t), 1);
-        };
+        // Fixed colour limits keep power comparable while seeking and changing channels.
+        const bool relative = scale == "relative";
+        const double lo = relative ? -10 : -20, hi = relative ? 10 : 40;
         for (int i = 0; i < 100; ++i) {
-            color(-20 + 60 * i / 99.);
+            const auto c = waterfallColor(i / 99., relative);
+            ctx->fillColor(c.r, c.g, c.b, 1);
             ctx->fillRect(776 + i, 12, 1, 12);
         }
         ctx->fillColor(.85, .90, .92, 1);
-        label(ctx, 884, 25, "−20 to +40 dB re 1 µV²/Hz");
+        label(ctx, 884, 25, relative ? "−10 to +10 dB re median spectrum" : "−20 to +40 dB re 1 µV²/Hz");
         if (valid < 8) {
             label(ctx, left, top, "Too few samples for a spectrum");
             return;
         }
         size_t target = std::bit_ceil(size_t(std::clamp(rate, 8., 8192.)));
         size_t n = std::min(target, std::bit_floor(size_t(valid)));
-        EEG::FFT fft(n);
-        std::vector<float> taper(n), real(n), imag(n);
-        double energy = 0;
-        for (size_t i = 0; i < n; ++i) {
-            taper[i] = 0.5 - 0.5 * std::cos(2 * std::numbers::pi * i / n);
-            energy += taper[i] * taper[i];
+        const auto method = EEG::RowEstimator::parse(estimator);
+        if (!rowEstimator || cachedN != n || cachedMethod != method) {
+            rowEstimator = std::make_unique<EEG::RowEstimator>(method, n);
         }
-        const double topHz = std::min(maxHz, rate / 2), binHz = rate / n;
-        const size_t bins = 1 + std::min(n / 2, size_t(std::floor(topHz / binHz + .5)));
+        const double topHz = std::min(maxHz, rate / 2), binHz = rowEstimator->binHz(rate);
+        const size_t bins = std::min(rowEstimator->bins(), 1 + size_t(std::floor(topHz / binHz + .5)));
         const size_t count = names.size();
         // Anchor FFTs to recording frames, so overlapping playback windows share exact rows.
-        const size_t maxRows = std::clamp<size_t>((16u << 20) / (bins * count), 1, bottom - top);
+        const size_t maxRows = std::clamp<size_t>((4u << 20) / (bins * count), 1, bottom - top);
         const U64 hop = std::max<U64>(n / 8, (stride - n) / maxRows + 1);
         const U64 end = first + valid - n;
         std::vector<U64> starts;
@@ -679,56 +700,45 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         if (starts.empty()) {
             starts.push_back(first);
         }
-        // Rows are laid out by FFT size and bin count; either change invalidates the cache.
-        if (cachedN != n || cachedBins != bins) {
+        // Rows are laid out by estimator, FFT size and bin count; any change invalidates them.
+        if (cachedN != n || cachedBins != bins || cachedMethod != method) {
             spectra.clear();
         }
         cachedN = n;
         cachedBins = bins;
+        cachedMethod = method;
         std::erase_if(spectra, [&](const auto &entry) {
             return !std::binary_search(starts.begin(), starts.end(), entry.first);
         });
-        std::vector<const uint8_t *> colors;
+        std::vector<const float *> levels;
         for (U64 t : starts) {
             auto [row, fresh] = spectra.try_emplace(t);
             if (fresh) {
-                row->second.resize(count * bins, 255); // 255 marks a missing spectrum.
+                row->second.assign(count * bins, NAN); // NaN marks a missing spectrum.
                 for (size_t c = 0; c < count; ++c) {
-                    const float *samples = input.data<F32>() + c * stride + (t - first);
-                    double mean = std::accumulate(samples, samples + n, 0.) / n;
-                    if (!std::isfinite(mean)) {
-                        continue;
-                    }
-                    for (size_t j = 0; j < n; ++j) {
-                        real[j] = (samples[j] - mean) * taper[j];
-                    }
-                    std::fill(imag.begin(), imag.end(), 0);
-                    fft.forward(real.data(), imag.data());
-                    for (size_t k = 0; k < bins; ++k) {
-                        double power = (k == 0 || k == n / 2 ? 1. : 2.) *
-                                       (double(real[k]) * real[k] + double(imag[k]) * imag[k]) /
-                                       (rate * energy);
-                        double db = 10 * std::log10(std::max(1e-20, power));
-                        row->second[c * bins + k] =
-                            std::lround(254 * std::clamp((db + 20) / 60., 0., 1.));
+                    auto psd = (*rowEstimator)(input.data<F32>() + c * stride + (t - first), rate);
+                    for (size_t k = 0; k < bins && k < psd.size(); ++k) {
+                        row->second[c * bins + k] = float(10 * std::log10(std::max(1e-20, psd[k])));
                     }
                 }
             }
-            colors.push_back(row->second.data());
+            levels.push_back(row->second.data());
         }
-        static const auto palette = [] {
-            std::array<std::array<uint8_t, 4>, 256> table{};
-            for (int i = 0; i < 255; ++i) {
-                double t = i / 254.;
-                table[i] = {uint8_t(255 * std::clamp(2 * t - .8, 0., 1.)),
-                            uint8_t(255 * std::min(1., 1.4 * t)),
-                            uint8_t(255 * (.15 + .65 * std::sin(std::numbers::pi * t))), 255};
+        static const auto palettes = [] {
+            std::array<std::array<std::array<uint8_t, 4>, 256>, 2> tables{};
+            for (int p = 0; p < 2; ++p) {
+                for (int i = 0; i < 255; ++i) {
+                    const auto c = waterfallColor(i / 254., p == 1);
+                    tables[p][i] = {uint8_t(255 * c.r), uint8_t(255 * c.g), uint8_t(255 * c.b), 255};
+                }
+                tables[p][255] = {14, 22, 27, 255};
             }
-            table[255] = {14, 22, 27, 255};
-            return table;
+            return tables;
         }();
+        const auto &palette = palettes[relative];
         ctx->flush();
         std::vector<std::array<int, 4>> tiles;
+        std::vector<float> reference(bins, 0.f), column;
         for (size_t tile = 0; tile < (grid ? count : 1); ++tile) {
             int col = grid ? tile % gridColumns() : 0, row = grid ? tile / gridColumns() : 0;
             int nx = grid ? gridColumns() : 1, ny = grid ? gridRows() : 1;
@@ -745,6 +755,20 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 continue;
             }
             tiles.push_back({x0, x1, y0, y1});
+            // Relative mode: each bin against this channel's median level across the window,
+            // which removes the 1/f slope so spindles, alpha and slow waves stand out.
+            for (size_t k = 0; k < bins && relative; ++k) {
+                column.clear();
+                for (const float *levelsRow : levels) {
+                    if (std::isfinite(levelsRow[c * bins + k])) column.push_back(levelsRow[c * bins + k]);
+                }
+                if (column.empty()) {
+                    reference[k] = 0;
+                    continue;
+                }
+                std::nth_element(column.begin(), column.begin() + column.size() / 2, column.end());
+                reference[k] = column[column.size() / 2];
+            }
             std::vector<size_t> xbins(x1 - x0);
             for (int x = x0; x < x1; ++x) {
                 xbins[x - x0] =
@@ -759,9 +783,13 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                     std::lround((offset - double(starts.front() - first) - n / 2.) / hop), 0,
                     starts.size() - 1);
                 auto *dest = pixels.data() + 4 * (y * width + x0);
-                auto *src = colors[idx] + c * bins;
+                const float *src = levels[idx] + c * bins;
                 for (auto k : xbins) {
-                    std::memcpy(dest, palette[src[k]].data(), 4);
+                    const float v = src[k];
+                    const size_t index = std::isfinite(v)
+                        ? size_t(std::lround(254 * std::clamp((v - reference[k] - lo) / (hi - lo), 0., 1.)))
+                        : 255;
+                    std::memcpy(dest, palette[index].data(), 4);
                     dest += 4;
                 }
             }
@@ -777,8 +805,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         if (grid) {
             label(
                 ctx, left, bottom + 30,
-                jst::fmt::format("Each tile: 0–{:g} Hz left to right   ·   {:.3f}–{:.3f} s bottom to top",
-                                 topHz, first / rate, (first + stride) / rate));
+                jst::fmt::format("Each tile: 0–{:g} Hz left to right   ·   {:.3f}–{:.3f} s bottom to top   ·   {}",
+                                 topHz, first / rate, (first + stride) / rate, estimatorLabel(n)));
             return;
         }
         auto timeY = [&](double sample) { return bottom - (bottom - top) * sample / stride; };
@@ -791,6 +819,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
         label(ctx, 5, top - 22, "Time (s)");
         label(ctx, left, bottom + 52, "Frequency (Hz)");
+        label(ctx, 640, bottom + 52, estimatorLabel(n));
     }
 
     void draw() {

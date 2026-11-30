@@ -87,6 +87,15 @@ int main(int argc, char** argv) try {
     pixels=capture("-spectrum");
     auto green=[&](int hz){ return pixels[(360*1280+84+(1250-84)*hz/50)*4+1]; };
     require(green(10)>210 && green(30)<80, "spectral peak at 10Hz");
+    // Relative scale: a stationary tone equals its own median, so it maps to the dark centre.
+    ok(graph->blockReconfigure("traces", {{"scale",std::string("relative")}}), "relative dB");
+    pixels=capture("-relative");
+    require(green(10)<60, "relative scale removes the stationary 10 Hz tone");
+    ok(graph->blockReconfigure("traces", {{"scale",std::string("absolute")},{"estimator",std::string("hann")}}), "Hann estimator");
+    pixels=capture("-hann");
+    require(green(10)>210 && green(30)<80, "Hann estimator keeps the 10 Hz peak");
+    ok(graph->blockReconfigure("traces", {{"estimator",std::string("multitaper")}}), "multitaper again");
+    pixels=capture("-spectrum-mt");
     surface->pushInputEvent(MouseEvent{.type=MouseEventType::Click,.button=MouseButton::Left,.position={.5f,.5f}});
     require(capture("-grid-restored")==grid, "expand and restore grid");
     ok(graph->blockReconfigure("recording", {{"startSeconds",F64{5}}}), "seek");

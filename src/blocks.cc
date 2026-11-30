@@ -61,6 +61,27 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
                                             "Show every channel. Click a tile to expand it.",
                                             {{"type", "bool"}}));
         }
+        if (candidate()->display == "waterfall") {
+            JST_CHECK(defineInterfaceConfig(
+                "estimator", "Spectral estimate",
+                "Multitaper (3 DPSS tapers, NW 2) gives the least speckle; Welch averages three "
+                "half-length Hann segments; Hann is a single periodogram.",
+                {{"type", "dropdown"},
+                 {"options", Parser::Sequence{
+                                 Parser::Map{{"label", "Multitaper"}, {"value", "multitaper"}},
+                                 Parser::Map{{"label", "Welch"}, {"value", "welch"}},
+                                 Parser::Map{{"label", "Single Hann"}, {"value", "hann"}},
+                             }}}));
+            JST_CHECK(defineInterfaceConfig(
+                "scale", "Power scale",
+                "Absolute dB re 1 µV²/Hz, or dB relative to each channel's median spectrum over the "
+                "window, which removes the 1/f slope.",
+                {{"type", "dropdown"},
+                 {"options", Parser::Sequence{
+                                 Parser::Map{{"label", "Absolute dB"}, {"value", "absolute"}},
+                                 Parser::Map{{"label", "Relative to median"}, {"value", "relative"}},
+                             }}}));
+        }
         if (candidate()->display != "traces") {
             JST_CHECK(defineInterfaceConfig("maxHz", "Max frequency",
                                             "Upper frequency of spectral displays, capped at Nyquist. "
