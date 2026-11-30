@@ -1,0 +1,36 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["numpy", "scipy"]
+# ///
+"""Compare dsp_test's dumped filters with SciPy. Usage: uv run tests/dsp_reference.py DIR"""
+import sys
+from pathlib import Path
+
+import numpy as np
+from scipy import signal
+
+d = Path(sys.argv[1])
+rate = 160.0
+ours = np.loadtxt(d / "sos.txt").reshape(-1, 6)
+hp = signal.butter(2, 0.3, "highpass", fs=rate, output="sos")
+lp = signal.butter(4, 35, "lowpass", fs=rate, output="sos")
+b, a = signal.iirnotch(60, 30, fs=rate)
+ref = np.vstack([hp, lp])
+freqs = np.linspace(0.01, 79.9, 2000)
+_, h_ours = signal.sosfreqz(ours, worN=freqs, fs=rate)
+_, h_ref = signal.sosfreqz(ref, worN=freqs, fs=rate)
+_, h_notch = signal.freqz(b, a, worN=freqs, fs=rate)
+h_ref = h_ref * h_notch
+err = np.max(np.abs(np.abs(h_ours) - np.abs(h_ref)))
+print(f"max |H| difference vs scipy butter+iirnotch: {err:.2e}")
+assert err < 1e-6, "frequency response differs from SciPy"
+
+x = np.loadtxt(d / "input.txt")
+y = np.loadtxt(d / "filtfilt.txt")
+ref_y = signal.sosfiltfilt(ref[:3], x, padtype=None)  # HP+LP only, as in the dump
+# Edges use different initial conditions; compare the interior.
+inner = slice(400, len(x) - 400)
+err = np.max(np.abs(y[inner] - ref_y[inner]))
+print(f"max filtfilt difference vs scipy sosfiltfilt (interior): {err:.2e} uV")
+assert err < 1e-3
+print("PASS: matches SciPy")

@@ -27,6 +27,8 @@ graph:
     provider: generic
     input:
       signal: '${graph.recording.output.signal}'
+    config:
+      filter: sleep
     meta:
       node:
         x: 360

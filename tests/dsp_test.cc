@@ -1,0 +1,88 @@
+// Platform-neutral unit tests for src/dsp.hh. Build with any C++20 compiler; no CyberEther needed.
+//   dsp_test            run built-in checks
+//   dsp_test dump DIR   also write reference vectors for tests/dsp_reference.py (SciPy comparison)
+#include "../src/dsp.hh"
+#include <cstdio>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+
+namespace {
+int failures = 0;
+void check(bool ok, const std::string &what) {
+    std::cout << (ok ? "  ok   " : "  FAIL ") << what << '\n';
+    failures += !ok;
+}
+bool near(double a, double b, double tol) { return std::abs(a - b) <= tol; }
+void write(const std::string &path, const std::vector<double> &v) {
+    std::ofstream f(path);
+    f.precision(17);
+    for (double x : v) f << x << '\n';
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    using namespace EEG;
+    const double rate = 160;
+    std::cout << "Filter design\n";
+    auto hp = butterworth(2, 0.3, rate, true), lp = butterworth(4, 35, rate, false);
+    check(near(magnitude(hp, 0.3, rate), std::sqrt(.5), 1e-6), "HP -3 dB at 0.3 Hz");
+    check(near(magnitude(lp, 35, rate), std::sqrt(.5), 1e-6), "LP -3 dB at 35 Hz");
+    check(near(magnitude(hp, 10, rate), 1, 1e-3), "HP passband at 10 Hz");
+    check(near(magnitude(lp, 10, rate), 1, 1e-3), "LP passband at 10 Hz");
+    check(magnitude(lp, 70, rate) < 0.02, "LP stopband at 70 Hz");
+    check(magnitude(hp, 0.01, rate) < 0.002, "HP rejects 0.01 Hz drift");
+    auto n = std::vector{notch(60, rate)};
+    check(magnitude(n, 60, rate) < 1e-9, "notch nulls 60 Hz");
+    check(magnitude(n, 50, rate) > 0.95 && magnitude(n, 70, rate) > 0.95, "notch narrow (50/70 Hz pass)");
+    check(design({0.3, 100, 0}, rate).size() == 1, "unrealizable 100 Hz LP at 160 Hz is skipped");
+    check(effective({0.3, 100, 60}, rate) == FilterSpec{0.3, 0, 60}, "effective() reports applied cutoffs");
+
+    std::cout << "Zero-phase filtering\n";
+    // 10 Hz tone on a large DC offset (as in RefEEG, about -28 mV): the HP+LP output is the tone,
+    // with no phase shift and no step transient from the offset.
+    const size_t count = 1600;
+    std::vector<double> x(count), tone(count);
+    for (size_t i = 0; i < count; ++i) {
+        double t = i / rate;
+        tone[i] = 50 * std::sin(2 * std::numbers::pi * 10 * t);
+        x[i] = tone[i] - 28000;
+    }
+    auto filtered = x;
+    auto sections = design({0.3, 35, 0}, rate);
+    filtfilt(sections, filtered, 2 * size_t(rate), 2 * size_t(rate));
+    double worst = 0;
+    // Without real neighbouring data, an artificial reflected edge needs ~3/highpass s to settle
+    // (SciPy's sosfiltfilt behaves identically); the viewer avoids this by reading real padding.
+    for (size_t i = 320; i < count - 640; ++i) worst = std::max(worst, std::abs(filtered[i] - tone[i]));
+    check(worst < 0.1, "tone recovered within 0.1 uV in the settled interior (max " + std::to_string(worst) + ")");
+    double edge = 0;
+    for (size_t i = 0; i < 160; ++i) edge = std::max(edge, std::abs(filtered[i] - tone[i]));
+    check(edge < 50, "no large edge transient from -28 mV offset (max " + std::to_string(edge) + ")");
+    // Padding with real data must reproduce the long-signal result inside the window.
+    std::vector<double> longer(6000);
+    for (size_t i = 0; i < longer.size(); ++i) {
+        double t = i / rate;
+        longer[i] = 30 * std::sin(2 * std::numbers::pi * 1.5 * t) + 20 * std::sin(2 * std::numbers::pi * 12 * t) - 500;
+    }
+    auto reference = longer;
+    filtfilt(sections, reference, 0, 0);
+    const size_t pad = settlingSamples({0.3, 35, 0}, rate), first = 3000, width = 800;
+    std::vector<double> window(longer.begin() + first - pad, longer.begin() + first + width + pad);
+    filtfilt(sections, window, 0, 0);
+    double diff = 0;
+    for (size_t i = 0; i < width; ++i) diff = std::max(diff, std::abs(window[pad + i] - reference[first + i]));
+    check(diff < 0.05, "padded window matches whole-signal filtering (max " + std::to_string(diff) + ")");
+
+    if (argc == 3 && std::string(argv[1]) == "dump") {
+        std::string dir = argv[2];
+        std::vector<double> coeffs;
+        for (auto &s : design({0.3, 35, 60}, rate)) coeffs.insert(coeffs.end(), {s.b0, s.b1, s.b2, 1, s.a1, s.a2});
+        write(dir + "/sos.txt", coeffs);
+        write(dir + "/input.txt", longer);
+        write(dir + "/filtfilt.txt", reference);
+    }
+    std::cout << (failures ? "FAILED: " + std::to_string(failures) + "\n" : std::string("PASS: dsp\n"));
+    return failures ? 1 : 0;
+}

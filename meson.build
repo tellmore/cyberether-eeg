@@ -5,3 +5,6 @@ plugin = shared_module('cyberether_eeg', ['src/brainvision.cc', 'src/blocks.cc',
   dependencies: [jetstream, apple], name_prefix: '', gnu_symbol_visibility: 'hidden',
   build_rpath: '@executable_path')
 executable('recording_smoke', 'tests/recording_smoke.cc', dependencies: [jetstream, apple])
+executable('integration_smoke', 'tests/integration_smoke.cc', dependencies: [jetstream, apple])
+executable('snapshot', 'tests/snapshot.cc', dependencies: [jetstream, apple])
+executable('dsp_test', 'tests/dsp_test.cc')

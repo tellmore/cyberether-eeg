@@ -68,6 +68,8 @@ struct RecordingSource : Module::Impl,
             JST_CHECK(output.setAttribute("eegChannels", labels));
             JST_CHECK(output.setAttribute("eegReferences", references));
             JST_CHECK(output.setAttribute("eegUnit", std::string("µV")));
+            // Viewers open their own read-only reader on this path for context around the window.
+            JST_CHECK(output.setAttribute("eegSourcePath", filepath));
             JST_CHECK(output.setAttribute("eegFrames", static_cast<U64>(recording->frames)));
             JST_CHECK(output.setAttribute("eegMarkerLabels", events));
             JST_CHECK(output.setAttribute("eegMarkerFrames", positions));

@@ -61,6 +61,24 @@ int main(int argc, char** argv) try {
     }
     require(cyan>1000, "visible cyan waveforms");
     require(amber>400, "event marker at 2 seconds");
+    // Display filter: a 7 Hz low-pass flattens C3 (10 Hz tone) but keeps O1 (5 Hz tone).
+    auto rowSpan=[&](const std::vector<U8>& px, int row, int rowsShown) {
+        int y0=69+(660-69)*row/rowsShown, y1=69+(660-69)*(row+1)/rowsShown, low=y1, high=y0;
+        for(int y=y0;y<y1;++y) for(int x=300;x<1000;++x) {
+            auto p=&px[(y*1280+x)*4];
+            if(p[0]<160 && p[1]>175 && p[2]>165) { low=std::min(low,y); high=std::max(high,y); }
+        }
+        return high-low;
+    };
+    require(rowSpan(pixels,0,4)>100, "raw C3 tone spans its row");
+    ok(graph->blockReconfigure("traces", {{"filter",std::string("custom")},{"highpassHz",F64{0.5}},{"lowpassHz",F64{7}}}), "custom filter");
+    auto filtered=capture("-filtered");
+    require(rowSpan(filtered,0,4)<20, "7 Hz low-pass removes the 10 Hz tone");
+    require(rowSpan(filtered,3,4)>100, "7 Hz low-pass keeps the 5 Hz tone");
+    require(std::abs(tensor.data<F32>()[25]-100.f) < .001, "output tensor stays raw");
+    ok(graph->blockReconfigure("traces", {{"filter",std::string("sleep")},{"notch",std::string("60")}}), "sleep preset");
+    require(rowSpan(capture("-sleep"),0,4)>100, "sleep preset keeps the 10 Hz tone");
+    ok(graph->blockReconfigure("traces", {{"filter",std::string("raw")},{"notch",std::string("off")}}), "raw again");
     ok(graph->blockReconfigure("traces", {{"waterfall",true}}), "waterfall on");
     auto grid=capture("-grid");
     auto surface=state("traces").surfaces.at(0);

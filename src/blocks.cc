@@ -48,9 +48,36 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
         JST_CHECK(defineInterfaceConfig("spanUV", "Row span",
                                         "Full vertical voltage range of each trace.",
                                         {{"type", "float"}, {"unit", "µV"}}));
-        return defineInterfaceConfig("center", "Center traces",
-                                     "Subtract each visible channel’s window median for display.",
-                                     {{"type", "bool"}});
+        JST_CHECK(defineInterfaceConfig("center", "Center traces",
+                                        "Subtract each visible channel’s window median for display.",
+                                        {{"type", "bool"}}));
+        JST_CHECK(defineInterfaceConfig(
+            "filter", "Display filter",
+            "Zero-phase filtering of the traces only. Sleep uses 0.3–35 Hz for EEG/EOG and 10–100 Hz "
+            "for EMG. Readouts and the output tensor stay raw.",
+            {{"type", "dropdown"},
+             {"options", Parser::Sequence{
+                             Parser::Map{{"label", "Raw"}, {"value", "raw"}},
+                             Parser::Map{{"label", "Sleep (AASM)"}, {"value", "sleep"}},
+                             Parser::Map{{"label", "ERP 0.1–30 Hz"}, {"value", "erp"}},
+                             Parser::Map{{"label", "Custom"}, {"value", "custom"}},
+                         }}}));
+        if (candidate()->filter == "custom") {
+            JST_CHECK(defineInterfaceConfig("highpassHz", "High-pass",
+                                            "Custom high-pass cutoff. 0 disables it.",
+                                            {{"type", "float"}, {"precision", 2}, {"unit", "Hz"}}));
+            JST_CHECK(defineInterfaceConfig("lowpassHz", "Low-pass",
+                                            "Custom low-pass cutoff. 0 disables it.",
+                                            {{"type", "float"}, {"precision", 1}, {"unit", "Hz"}}));
+        }
+        return defineInterfaceConfig("notch", "Line-noise notch",
+                                     "Mains notch for filtered views (Sleep, ERP and Custom).",
+                                     {{"type", "dropdown"},
+                                      {"options", Parser::Sequence{
+                                                      Parser::Map{{"label", "Off"}, {"value", "off"}},
+                                                      Parser::Map{{"label", "50 Hz"}, {"value", "50"}},
+                                                      Parser::Map{{"label", "60 Hz"}, {"value", "60"}},
+                                                  }}});
     }
     Result create() override {
         return moduleCreate("traces", config, {{"signal", inputs().at("signal")}});
