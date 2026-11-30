@@ -31,6 +31,8 @@ int main(int argc, char **argv) try {
     success(graph->importFromFile(argv[2]), "open viewer graph");
     success(graph->blockReconfigure("recording", {{"filepath", std::string(argv[3])}}),
             "choose recording");
+    // Fixed-coordinate checks assume the plot starts at y=69 (no overview strip).
+    success(graph->blockReconfigure("traces", {{"overview", false}}), "overview off");
     success(instance->start(), "start instance");
     auto state = [&](const char *name) {
         Flowgraph::View::BlockData block;

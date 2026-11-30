@@ -29,6 +29,7 @@ graph:
       signal: '${graph.recording.output.signal}'
     config:
       filter: sleep
+      overview: true
     meta:
       node:
         x: 360

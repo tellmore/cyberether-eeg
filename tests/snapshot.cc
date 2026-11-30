@@ -1,14 +1,16 @@
 // Render the EEG Trace View surface to PPM images with arbitrary block settings, for visual review.
 //   snapshot bundle.cep viewer.yml recording.vhdr out-prefix [step ...]
 // Each step is `block.key=value` (applied in order) or `@name` (capture to out-prefix-name.ppm),
-// or `click:x,y` (normalized surface click) or `key:Name` (Left, Right, PageUp, PageDown, N, P, Home, End).
+// `wait:ms` (keep presenting while background work runs), `click:x,y` (normalized surface click) or `key:Name` (Left, Right, PageUp, PageDown, N, P, Home, End).
 // Values `true`/`false` become booleans, numbers become F64 and anything else a string;
 // a leading ' forces a string (key='60).
 #include <jetstream/instance.hh>
 #include <jetstream/plugin.hh>
 #include <jetstream/flowgraph_view.hh>
 #include <jetstream/module_surface.hh>
+#include <chrono>
 #include <cstdlib>
+#include <thread>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -66,6 +68,14 @@ int main(int argc, char **argv) try {
             block("traces").surfaces.at(0)->pushInputEvent(
                 MouseEvent{.type = MouseEventType::Click, .button = MouseButton::Left, .position = {x, y}});
             settle();
+            continue;
+        }
+        if (step.starts_with("wait:")) { // let background work (the overview) progress
+            auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::stoi(step.substr(5)));
+            while (std::chrono::steady_clock::now() < until) {
+                settle();
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
             continue;
         }
         if (step.starts_with("key:")) {

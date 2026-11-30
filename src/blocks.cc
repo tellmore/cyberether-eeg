@@ -71,6 +71,13 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
                              Parser::Map{{"label", "Spectral waterfall"}, {"value", "waterfall"}},
                              Parser::Map{{"label", "Power spectrum (PSD)"}, {"value", "psd"}},
                          }}}));
+        if (candidate()->display == "traces") {
+            JST_CHECK(defineInterfaceConfig(
+                "overview", "Recording overview",
+                "Strip above the traces: 0–25 Hz spectrogram of the whole recording (4 s multitaper "
+                "windows, mean of up to six EEG rows), computed in the background. Click it to go there.",
+                {{"type", "bool"}}));
+        }
         if (candidate()->display == "waterfall") {
             JST_CHECK(defineInterfaceConfig("allChannels", "All-channel grid",
                                             "Show every channel. Click a tile to expand it.",
@@ -87,15 +94,17 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
                                  Parser::Map{{"label", "Welch"}, {"value", "welch"}},
                                  Parser::Map{{"label", "Single Hann"}, {"value", "hann"}},
                              }}}));
-            JST_CHECK(defineInterfaceConfig(
-                "scale", "Power scale",
-                "Absolute dB re 1 µV²/Hz, or dB relative to each channel's median spectrum over the "
-                "window, which removes the 1/f slope.",
-                {{"type", "dropdown"},
-                 {"options", Parser::Sequence{
-                                 Parser::Map{{"label", "Absolute dB"}, {"value", "absolute"}},
-                                 Parser::Map{{"label", "Relative to median"}, {"value", "relative"}},
-                             }}}));
+        }
+        if (candidate()->display == "waterfall" || (candidate()->display == "traces" && candidate()->overview)) {
+        JST_CHECK(defineInterfaceConfig(
+            "scale", "Power scale",
+            "Absolute dB re 1 µV²/Hz, or dB relative to each channel's median spectrum over the "
+            "window, which removes the 1/f slope.",
+            {{"type", "dropdown"},
+             {"options", Parser::Sequence{
+                             Parser::Map{{"label", "Absolute dB"}, {"value", "absolute"}},
+                             Parser::Map{{"label", "Relative to median"}, {"value", "relative"}},
+                         }}}));
         }
         if (candidate()->display != "traces") {
             JST_CHECK(defineInterfaceConfig("maxHz", "Max frequency",

@@ -14,6 +14,7 @@
 #include "fft.hh"
 #include "events.hh"
 #include "montage.hh"
+#include "overview.hh"
 #include "spectral.hh"
 #include <bit>
 #include <array>
@@ -29,7 +30,9 @@
 
 namespace Jetstream::Modules {
 namespace {
-constexpr int width = 1280, height = 720, left = 84, right = 1250, top = 69, bottom = 660;
+constexpr int width = 1280, height = 720, left = 84, right = 1250, plotTop = 69, bottom = 660;
+// Overview strip (traces display): whole recording, 0–25 Hz, between the header and event lanes.
+constexpr int stripTop = 38, stripBottom = 98, overviewShift = 66;
 
 void line(EEG::Canvas* ctx, double x, double y, double x2, double y2) {
     ctx->moveTo(x, y);
@@ -74,6 +77,14 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     std::vector<bool> eventShown;
     std::string seekKey;
     std::optional<double> clockStart; // wall-clock seconds of day at recording frame 0
+    int top = plotTop;                // plot top; lower when the overview strip is shown
+    std::string sourcePath;
+    std::unique_ptr<EEG::Overview> overviewJob;
+    std::string overviewKey;
+    std::vector<uint8_t> overviewImage; // cached RGBA strip
+    size_t overviewImageDone = SIZE_MAX;
+    std::string overviewImageScale;
+    const EEG::Overview *overviewImageJob = nullptr;
     std::vector<U64> positions, lengths, eventChannels;
     std::vector<size_t> selected, averaged; // channels read by rows; channels in the common average
     std::vector<uint8_t> pixels;
@@ -386,7 +397,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             for (size_t lane = 0; lane < laneEnd.size(); ++lane) {
                 if (lx >= laneEnd[lane] + 6) {
                     ctx->fillColor(c.r, c.g, c.b, 1);
-                    ctx->text(lx, 45 + 14 * lane, text, true);
+                    ctx->text(lx, top - 24 + 14 * lane, text, true);
                     laneEnd[lane] = lx + w;
                     break;
                 }
@@ -512,7 +523,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             return Result::ERROR;
         }
         try {
-            reader = std::make_unique<eeg::Recording>(attribute<std::string>(input, "eegSourcePath"));
+            sourcePath = attribute<std::string>(input, "eegSourcePath");
+            reader = std::make_unique<eeg::Recording>(sourcePath);
             if (reader->frames != frames || reader->channels.size() != names.size()) {
                 reader.reset();
             }
@@ -566,6 +578,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         allChannels = candidate()->allChannels;
         display = candidate()->display;
         maxHz = candidate()->maxHz;
+        overview = candidate()->overview;
         estimator = candidate()->estimator;
         scale = candidate()->scale;
         bandGuides = candidate()->bandGuides;
@@ -591,6 +604,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         return surfaceCreateManifest({.id = "default", .size = {width, height}, .surface = texture});
     }
     Result destroy() override {
+        overviewJob.reset(); // stops and joins the worker
         if (render() && texture) {
             JST_CHECK(render()->unbind(texture));
             texture.reset();
@@ -610,16 +624,25 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             if (auto key = std::get_if<KeyEvent>(&event); key && key->type == KeyEventType::Press) {
                 handleKey(key->key);
             }
-            if (auto click = SurfaceMouseEvent(event); display == "waterfall" && click &&
-                                                       click->type == MouseEventType::Click &&
+            if (auto click = SurfaceMouseEvent(event); click && click->type == MouseEventType::Click &&
                                                        click->button == MouseButton::Left) {
-                clickWaterfall(click->position.x * width, click->position.y * height);
+                const double x = click->position.x * width, y = click->position.y * height;
+                if (display == "waterfall") {
+                    clickWaterfall(x, y);
+                } else if (showOverview() && x >= left && x < right && y >= stripTop && y < stripBottom) {
+                    // Centre the window on the clicked time (paging then snaps to its epoch).
+                    const double t = (x - left) / (right - left) * double(frames) / rate;
+                    requestSeek(t - double(input.shape()[1]) / rate / 2);
+                }
             }
             if (auto mouse = SurfaceMouseEvent(event); mouse && display != "waterfall") {
                 mouseX = mouse->type == MouseEventType::Leave ? -1 : mouse->position.x * width;
                 mouseY = mouse->position.y * height;
                 redraw = true;
             }
+        }
+        if (showOverview() && overviewJob && overviewJob->done() != overviewImageDone) {
+            redraw = true; // new overview columns arrived
         }
         if (!redraw) {
             return Result::SUCCESS;
@@ -913,6 +936,142 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         label(ctx, 640, bottom + 52, estimatorLabel(n));
     }
 
+    bool showOverview() const { return overview && display == "traces" && !sourcePath.empty(); }
+    // (Re)starts the background spectrogram when the rows it averages change.
+    void ensureOverview() {
+        if (!showOverview()) {
+            return;
+        }
+        std::vector<Row> chosen;
+        for (const auto &row : rows) {
+            if (row.kind == EEG::Kind::EEG && chosen.size() < 6) chosen.push_back(row);
+        }
+        if (chosen.empty()) {
+            chosen.assign(rows.begin(), rows.begin() + std::min<size_t>(6, rows.size()));
+        }
+        std::string key;
+        for (const auto &row : chosen) {
+            key += row.label + (row.minusAverage ? "~avg" : "") + ";";
+            for (auto [c, w] : row.terms) key += jst::fmt::format("{}:{};", c, w);
+        }
+        if (key != overviewKey || !overviewJob) {
+            overviewJob.reset();
+            overviewJob = std::make_unique<EEG::Overview>(sourcePath, chosen, averaged);
+            overviewKey = key;
+            overviewImageDone = SIZE_MAX;
+        }
+    }
+    // Renders the overview cells to a cached RGBA strip: absolute dB on a 2nd–98th percentile
+    // range, or relative to each frequency's median over the recording (±10 dB).
+    void buildOverviewImage() {
+        const auto &job = *overviewJob;
+        const size_t done = job.done();
+        const bool relative = scale == "relative";
+        if (overviewImageJob == &job && overviewImageDone == done && overviewImageScale == scale) {
+            return;
+        }
+        const int w = right - left, h = stripBottom - stripTop;
+        overviewImage.assign(size_t(w) * h * 4, 0);
+        const auto cells = job.snapshot();
+        const size_t bins = job.bins(), columns = job.columns();
+        std::vector<float> reference(bins, 0.f), finite;
+        double lo = -10, hi = 10;
+        if (relative) {
+            for (size_t k = 0; k < bins; ++k) {
+                finite.clear();
+                for (size_t c = 0; c < done; ++c) {
+                    if (std::isfinite(cells[c * bins + k])) finite.push_back(cells[c * bins + k]);
+                }
+                if (!finite.empty()) {
+                    std::nth_element(finite.begin(), finite.begin() + finite.size() / 2, finite.end());
+                    reference[k] = finite[finite.size() / 2];
+                }
+            }
+        } else {
+            for (size_t i = 0; i < done * bins; ++i) {
+                if (std::isfinite(cells[i])) finite.push_back(cells[i]);
+            }
+            if (!finite.empty()) {
+                std::nth_element(finite.begin(), finite.begin() + finite.size() / 50, finite.end());
+                lo = finite[finite.size() / 50];
+                std::nth_element(finite.begin(), finite.begin() + finite.size() * 49 / 50, finite.end());
+                hi = std::max(lo + 1, double(finite[finite.size() * 49 / 50]));
+            }
+        }
+        const double topHz = std::min(EEG::Overview::topHz, rate / 2);
+        for (int x = 0; x < w; ++x) {
+            const double centre = (x + .5) / w * double(frames);
+            const double column = std::round((centre - job.length() / 2.0) / double(job.hop()));
+            const size_t c = size_t(std::clamp(column, 0.0, double(columns ? columns - 1 : 0)));
+            for (int y = 0; y < h; ++y) {
+                const size_t k = std::min(bins - 1, size_t(std::lround((h - y - .5) / h * topHz / job.binHz())));
+                uint8_t *dest = overviewImage.data() + 4 * (size_t(y) * w + x);
+                const float v = c < done ? cells[c * bins + k] : NAN;
+                if (!std::isfinite(v)) {
+                    dest[0] = 20, dest[1] = 30, dest[2] = 36, dest[3] = 255;
+                    continue;
+                }
+                const auto col = waterfallColor(std::clamp((v - reference[k] - lo) / (hi - lo), 0., 1.), relative);
+                dest[0] = uint8_t(255 * col.r), dest[1] = uint8_t(255 * col.g), dest[2] = uint8_t(255 * col.b), dest[3] = 255;
+            }
+        }
+        overviewImageJob = &job;
+        overviewImageDone = done;
+        overviewImageScale = scale;
+    }
+    void drawOverview(U64 first, U64 stride) {
+        auto ctx = context.get();
+        ensureOverview();
+        ctx->fillColor(.62, .68, .72, 1);
+        ctx->text(8, stripTop + 18, "Overview", true);
+        ctx->text(8, stripTop + 34, jst::fmt::format("0–{:g} Hz", std::min(EEG::Overview::topHz, rate / 2)), true);
+        if (!overviewJob || !overviewJob->ready()) {
+            ctx->fillColor(.08, .12, .14, 1);
+            ctx->fillRect(left, stripTop, right - left, stripBottom - stripTop);
+            ctx->fillColor(.62, .68, .72, 1);
+            ctx->text(left + 8, stripTop + 34, "Computing whole-recording spectrogram…", true);
+            return;
+        }
+        buildOverviewImage();
+        ctx->flush();
+        const int w = right - left;
+        for (int y = stripTop; y < stripBottom; ++y) {
+            std::memcpy(pixels.data() + 4 * (size_t(y) * width + left),
+                        overviewImage.data() + 4 * size_t(y - stripTop) * w, size_t(w) * 4);
+        }
+        // Event ticks along the bottom edge, then the current window as a box.
+        for (size_t i = 0; i < positions.size(); ++i) {
+            if (!eventApplies(i) || eventTypes[i] == "New Segment") continue;
+            const auto &c = eventColors[i];
+            ctx->fillColor(c.r, c.g, c.b, 1);
+            ctx->fillRect(left + double(positions[i]) / frames * w, stripBottom - 5, 2, 5);
+        }
+        const double bx = left + double(first) / frames * w, bw = std::max(3.0, double(stride) / frames * w);
+        ctx->fillColor(1, 1, 1, .9);
+        ctx->fillRect(bx, stripTop - 2, bw, 2);
+        ctx->fillRect(bx, stripBottom, bw, 2);
+        ctx->fillRect(bx, stripTop - 2, 1.5, stripBottom - stripTop + 4);
+        ctx->fillRect(bx + bw - 1.5, stripTop - 2, 1.5, stripBottom - stripTop + 4);
+        std::string status;
+        if (auto error = overviewJob->error(); !error.empty()) {
+            status = "Overview unavailable: " + error;
+        } else if (!overviewJob->finished() && overviewJob->columns()) {
+            status = jst::fmt::format("Computing overview… {}%", 100 * overviewJob->done() / overviewJob->columns());
+        }
+        if (!status.empty()) {
+            const double tw = ctx->textWidth(status, true);
+            ctx->fillColor(.055, .085, .105, .85);
+            ctx->fillRect(right - tw - 14, stripTop + 2, tw + 10, 16);
+            ctx->fillColor(.85, .90, .92, 1);
+            ctx->text(right - tw - 9, stripTop + 14, status, true);
+        }
+        if (mouseX >= left && mouseX < right && mouseY >= stripTop && mouseY < stripBottom) {
+            const double t = (mouseX - left) / w * double(frames) / rate;
+            ctx->fillColor(.85, .90, .92, 1);
+            label(ctx, 430, 25, jst::fmt::format("Overview  {:.1f} s {}  ·  click to go there", t, clockAt(t * rate)));
+        }
+    }
+
     // One vertical bar per row kind in the bottom-right corner, sized to a round voltage.
     void drawScaleBars(double rowHeight) {
         auto ctx = context.get();
@@ -953,6 +1112,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         const auto stride = input.shape()[1];
         const U64 first = attribute<U64>(input, "eegFirstFrame");
         const U64 valid = std::min(stride, attribute<U64>(input, "eegValidFrames"));
+        top = showOverview() ? plotTop + overviewShift : plotTop;
         const double rowHeight = double(bottom - top) / rows.size();
         const double duration = stride / rate;
         ctx->fillColor(0.055, 0.085, 0.105, 1);
@@ -972,7 +1132,11 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
         const bool hovering = mouseX >= left && mouseX < right && mouseY >= top && mouseY < bottom &&
                               size_t((mouseX - left) * stride / (right - left)) < valid;
-        if (!hovering) {
+        const bool overStrip = showOverview() && mouseX >= left && mouseX < right && mouseY >= stripTop && mouseY < stripBottom;
+        if (showOverview()) {
+            drawOverview(first, stride);
+        }
+        if (!hovering && !overStrip) {
             label(ctx, 430, 25,
                   jst::fmt::format("{}  ·  {}{}{}", spanLabel(), filterLabel(), center ? "  ·  centered" : "",
                                    negativeUp ? "  ·  negative up" : ""));

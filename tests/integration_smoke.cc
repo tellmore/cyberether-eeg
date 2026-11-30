@@ -25,6 +25,8 @@ int main(int argc, char** argv) try {
     ok(instance->flowgraphCreate("eegtest", {}, graph), "create graph");
     ok(graph->importFromFile(argv[2]), "import graph");
     ok(graph->blockReconfigure("recording", {{"filepath", std::string(argv[3])}}), "open synthetic recording");
+    // Fixed-coordinate checks below assume the plot starts at y=69; the overview is tested last.
+    ok(graph->blockReconfigure("traces", {{"overview", false}}), "overview off");
     ok(instance->start(), "start instance");
     auto compute = [&] { for (int i=0;i<3;++i) ok(graph->compute(), "compute"); };
     auto state = [&](const char* name) {
@@ -174,6 +176,18 @@ int main(int argc, char** argv) try {
     require(std::abs(peakX-(84+1016/5))<12, "PSD peak at 10 Hz");
     ok(graph->blockReconfigure("traces", {{"display",std::string("traces")},{"channels",std::string("C4,C3")}}), "select channels");
     capture("-eof");
+    // Overview strip (y 38..98, 0..25 Hz, low at bottom): the mean of C3/Cz/C4/O1 has tones at
+    // 5/10/15/20 Hz, so 10 Hz is bright and 12.5 Hz dark. Clicking mid-strip centres 15 s.
+    ok(graph->blockReconfigure("traces", {{"overview", true},{"channels",std::string("")}}), "overview on");
+    for(int i=0;i<40;++i){ ok(instance->present(),"present overview"); std::this_thread::sleep_for(std::chrono::milliseconds(25)); }
+    auto strip=capture("-overview");
+    auto stripGreen=[&](double hz){ int y=int(98-hz/25*60); return int(strip[(y*1280+667)*4+1]); };
+    require(stripGreen(10)>stripGreen(12.5)+80, "overview shows the 10 Hz band");
+    ok(graph->blockReconfigure("recording", {{"startSeconds",F64{0}}}), "seek start");
+    compute();
+    surface->pushInputEvent(MouseEvent{.type=MouseEventType::Click,.button=MouseButton::Left,.position={(84+0.5f*1166)/1280.f,60/720.f}});
+    for(int i=0;i<3;++i){ ok(instance->present(),"present click"); compute(); }
+    require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==10000, "overview click centres the window");
     ok(instance->stop(), "stop");
     ok(instance->destroy(), "destroy");
     std::cout << "PASS: plugin, calibration, traces, event timing, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF.\n";
