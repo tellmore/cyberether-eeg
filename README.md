@@ -9,7 +9,7 @@ Browse BrainVision EEG recordings in **CyberEther 2.0.0** on **macOS (Apple Sili
 | macOS, Apple Silicon | `Open EEG Viewer.command` | `dist/CyberEtherEEG.cep` |
 | Windows x64 | `Open EEG Viewer.cmd` | `dist/CyberEtherEEG-windows-x86_64.cep` |
 
-**Build status:** the Mac bundle is version **0.5.0**, tested against the installed macOS CyberEther 2.0.0 runtime. The 0.5.0 source passes a mingw-w64 compile check of its Windows code paths, but the Windows bundle in `dist/` is still **0.4.1** until it is rebuilt with `tools/build_windows.py` and tested with `tools/run_tests.py` on Windows. Intel Macs and Windows ARM64 are not covered by these bundles.
+**Build status:** both bundles are version **0.5.0**. The Mac bundle is tested against the installed macOS CyberEther 2.0.0 runtime. The Windows bundle is built with MSVC (Visual Studio 2026 Build Tools) and tested on Windows 11 x64 with an NVIDIA GPU: the DSP unit tests and all synthetic GPU integration checks pass, and the PhysioNet demo recording opens and closes cleanly in CyberEther 2.0.0. Intel Macs and Windows ARM64 are not covered by these bundles.
 
 ## Quick start
 
@@ -96,6 +96,8 @@ Run `python3 tools/run_tests.py` after building (on Windows, `python tools\run_t
 
 
 Windows integration tests exercise the installed runtime and Vulkan texture capture with a synthetic recording: calibrated samples, trace colors, marker timing, a known 10 Hz spectral peak, grid expansion/restoration, seeking, play/pause, channel selection, and final-window NaN padding. The reader was also checked against a PyCorder recording with a `-1` marker channel. Personal recordings are not included.
+
+**Known runtime issue on Windows:** with an NVIDIA GPU, `integration_verify.exe` can print its PASS line and then exit with `0xC0000005`, so `tools/run_tests.py` reports the integration test as failed. The crash happens after `main()` returns, while CyberEther's `jetstream.dll` destroys its Vulkan backend during process shutdown (`LdrShutdownProcess` → `Backend::Vulkan::~Vulkan` → NVIDIA driver → null call); the plugin DLL is already unloaded by then. Treat the PASS line as the result until this is fixed in CyberEther. The CyberEther app itself exited cleanly in testing.
 
 `tests/make_synthetic.py` creates the synthetic fixture; `tests/integration_smoke.cc` contains the GPU integration check. The existing `tests/recording_smoke.cc` is a Mac test tied to specific reference recordings. Mac validation also passed the synthetic GPU integration check and the reference-recording regression checks.
 
