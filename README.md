@@ -35,11 +35,19 @@ These views show subject 001, run 04 from PhysioNet’s EEG Motor Movement/Image
 
 **Traces** show C3, Cz and C4 in the first ten seconds with the Sleep display filter (0.3–35 Hz). Task periods are shaded by condition (T0 rest, T2 right-fist imagery) and the whole-run spectrogram overview sits above them, with the current window boxed.
 
-![Filtered EEG traces for C3, Cz and C4 with shaded task periods and a whole-run overview](examples/physionet/S001R04-traces.png)
+
+
+https://github.com/user-attachments/assets/0e3c4b80-9e1f-4bea-8ac3-bee3f43686a2
+
+
 
 **Spectral waterfall** shows multitaper spectra for all 64 channels across the same time window, with band guides above each column and task onsets as coloured lines. Click a tile to enlarge it.
 
-![Grid of 64 channel spectral waterfalls](examples/physionet/S001R04-waterfall.png)
+
+
+https://github.com/user-attachments/assets/5e077b25-8aa6-4004-8239-32b6a419dddb
+
+
 
 The recording is from Schalk (2009), EEG Motor Movement/Imagery Dataset, version 1.0.0, PhysioNet. [Dataset DOI and license](https://doi.org/10.13026/C28G6P)
 
