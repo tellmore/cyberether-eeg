@@ -2,6 +2,10 @@
 
 Browse BrainVision EEG recordings in **CyberEther 2.0.0** on **macOS (Apple Silicon)** and **Windows x64**. View filtered or raw traces with sleep and ERP montages, coloured recording events, per-channel multitaper waterfalls, power spectra and a whole-recording spectrogram overview from one shared source tree.
 
+This is an independent, third-party plugin for [CyberEther](https://github.com/luigifcruz/CyberEther). It is not affiliated with or endorsed by the CyberEther project.
+
+**For research and education only.** This viewer is not a medical device and must not be used for clinical diagnosis, monitoring or treatment decisions.
+
 ## Choose your platform
 
 | Platform | Launcher | Plugin bundle |
