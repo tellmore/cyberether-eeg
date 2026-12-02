@@ -37,6 +37,13 @@ class Canvas {
     Gdiplus::Bitmap bitmap;
     Gdiplus::Graphics graphics;
     Gdiplus::Font font{L"Segoe UI", 17, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel};
+    Gdiplus::Font smallFont{L"Segoe UI", 13, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel};
+    static std::wstring widen(const std::string& value) {
+        int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), int(value.size()), nullptr, 0);
+        std::wstring wide(n > 0 ? n : 0, L'\0');
+        if (n > 0) MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), int(value.size()), wide.data(), n);
+        return wide;
+    }
     Gdiplus::Color fill{255, 255, 255, 255}, strokeColorValue{255, 255, 255, 255};
     Gdiplus::GraphicsPath path;
     Gdiplus::PointF cursor{};
@@ -48,32 +55,51 @@ class Canvas {
     }
 #else
     CGContextRef context = nullptr;
-    CTFontRef font = nullptr;
+    CTFontRef font = nullptr, smallFont = nullptr;
+    // Caller releases the returned line.
+    CTLineRef makeLine(const std::string& value, bool small) const {
+        auto str = CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8*>(value.data()),
+            value.size(), kCFStringEncodingUTF8, false);
+        if (!str) return nullptr;
+        const void* keys[] = {kCTFontAttributeName, kCTForegroundColorFromContextAttributeName};
+        const void* vals[] = {small ? smallFont : font, kCFBooleanTrue};
+        auto attrs = CFDictionaryCreate(nullptr, keys, vals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        auto attributed = CFAttributedStringCreate(nullptr, str, attrs);
+        auto row = CTLineCreateWithAttributedString(attributed);
+        CFRelease(attributed); CFRelease(attrs); CFRelease(str);
+        return row;
+    }
 #endif
 public:
-    Canvas(uint8_t* pixels, int width, int height)
+    // Draws into `width` x `height` device pixels at `pixels` (rows `stride` bytes apart). All
+    // coordinates are in points: one point is `scale` device pixels.
+    Canvas(uint8_t* pixels, int width, int height, int stride = 0, double scale = 1)
 #ifdef _WIN32
-        : bitmap(width, height, width * 4, PixelFormat32bppPARGB, pixels), graphics(&bitmap)
+        : bitmap(width, height, stride ? stride : width * 4, PixelFormat32bppPARGB, pixels), graphics(&bitmap)
 #endif
     {
+        if (!stride) stride = width * 4;
 #ifdef _WIN32
         if (bitmap.GetLastStatus() != Gdiplus::Ok || graphics.GetLastStatus() != Gdiplus::Ok)
             throw std::runtime_error("Cannot create Windows trace canvas.");
         graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        graphics.ScaleTransform(float(scale), float(scale));
 #else
         auto space = CGColorSpaceCreateDeviceRGB();
-        context = CGBitmapContextCreate(pixels, width, height, 8, width * 4, space,
+        context = CGBitmapContextCreate(pixels, width, height, 8, stride, space,
             CGBitmapInfo(kCGImageAlphaPremultipliedLast) | kCGBitmapByteOrder32Big);
         CGColorSpaceRelease(space);
         font = CTFontCreateWithName(CFSTR("Helvetica"), 17, nullptr);
-        if (!context || !font) {
+        smallFont = CTFontCreateWithName(CFSTR("Helvetica"), 13, nullptr);
+        if (!context || !font || !smallFont) {
             if (context) CGContextRelease(context);
             if (font) CFRelease(font);
+            if (smallFont) CFRelease(smallFont);
             throw std::runtime_error("Cannot create Mac trace canvas.");
         }
         CGContextTranslateCTM(context, 0, height);
-        CGContextScaleCTM(context, 1, -1);
+        CGContextScaleCTM(context, scale, -scale);
 #endif
     }
     Canvas(const Canvas&) = delete;
@@ -82,6 +108,7 @@ public:
 #ifndef _WIN32
         CGContextRelease(context);
         CFRelease(font);
+        CFRelease(smallFont);
 #endif
     }
     void fillColor(double r, double g, double b, double a) {
@@ -163,27 +190,73 @@ public:
         CGContextFlush(context);
 #endif
     }
-    void text(double x, double y, const std::string& value) {
+    // Draws a top-down, premultiplied RGBA image of w x h pixels into the rectangle (x, y, dw, dh)
+    // in points, without smoothing.
+    void image(const uint8_t* rgba, int w, int h, double x, double y, double dw, double dh) {
+        if (w <= 0 || h <= 0) return;
 #ifdef _WIN32
-        int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), int(value.size()), nullptr, 0);
-        if (!n) return;
-        std::wstring wide(n, L'\0');
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), int(value.size()), wide.data(), n);
-        Gdiplus::SolidBrush brush(fill);
-        graphics.DrawString(wide.data(), n, &font, Gdiplus::PointF(float(x), float(y - 17)), &brush);
+        std::vector<uint8_t> bgra(rgba, rgba + size_t(w) * h * 4);
+        for (size_t i = 0; i < bgra.size(); i += 4) std::swap(bgra[i], bgra[i + 2]);
+        Gdiplus::Bitmap source(w, h, w * 4, PixelFormat32bppPARGB, bgra.data());
+        const auto interpolation = graphics.GetInterpolationMode();
+        const auto offset = graphics.GetPixelOffsetMode();
+        graphics.SetInterpolationMode(Gdiplus::InterpolationModeNearestNeighbor);
+        graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        graphics.DrawImage(&source, Gdiplus::RectF(float(x), float(y), float(dw), float(dh)));
+        graphics.SetInterpolationMode(interpolation);
+        graphics.SetPixelOffsetMode(offset);
 #else
-        auto str = CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8*>(value.data()),
-            value.size(), kCFStringEncodingUTF8, false);
-        if (!str) return;
-        const void* keys[] = {kCTFontAttributeName, kCTForegroundColorFromContextAttributeName};
-        const void* vals[] = {font, kCFBooleanTrue};
-        auto attrs = CFDictionaryCreate(nullptr, keys, vals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-        auto attributed = CFAttributedStringCreate(nullptr, str, attrs);
-        auto row = CTLineCreateWithAttributedString(attributed);
+        auto provider = CGDataProviderCreateWithData(nullptr, rgba, size_t(w) * h * 4, nullptr);
+        auto space = CGColorSpaceCreateDeviceRGB();
+        auto picture = CGImageCreate(w, h, 8, 32, size_t(w) * 4, space,
+            CGBitmapInfo(kCGImageAlphaPremultipliedLast) | kCGBitmapByteOrder32Big, provider, nullptr, false,
+            kCGRenderingIntentDefault);
+        CGColorSpaceRelease(space);
+        CGDataProviderRelease(provider);
+        if (!picture) return;
+        // The context is flipped (y down); flip back locally so the image is upright.
+        CGContextSaveGState(context);
+        CGContextSetInterpolationQuality(context, kCGInterpolationNone);
+        CGContextTranslateCTM(context, x, y + dh);
+        CGContextScaleCTM(context, 1, -1);
+        CGContextDrawImage(context, CGRectMake(0, 0, dw, dh), picture);
+        CGContextRestoreGState(context);
+        CGImageRelease(picture);
+#endif
+    }
+    // Draws UTF-8 text with its baseline at y. `small` selects the 13 px annotation font.
+    void text(double x, double y, const std::string& value, bool small = false) {
+#ifdef _WIN32
+        auto wide = widen(value);
+        if (wide.empty()) return;
+        auto& f = small ? smallFont : font;
+        Gdiplus::SolidBrush brush(fill);
+        graphics.DrawString(wide.data(), int(wide.size()), &f,
+                            Gdiplus::PointF(float(x), float(y - (small ? 13 : 17))), &brush);
+#else
+        auto row = makeLine(value, small);
+        if (!row) return;
         CGContextSetTextMatrix(context, CGAffineTransformMakeScale(1, -1));
         CGContextSetTextPosition(context, x, y);
         CTLineDraw(row, context);
-        CFRelease(row); CFRelease(attributed); CFRelease(attrs); CFRelease(str);
+        CFRelease(row);
+#endif
+    }
+    // Advance width of text in pixels, for laying out labels without overlap.
+    double textWidth(const std::string& value, bool small = false) {
+#ifdef _WIN32
+        auto wide = widen(value);
+        if (wide.empty()) return 0;
+        Gdiplus::RectF bounds;
+        graphics.MeasureString(wide.data(), int(wide.size()), small ? &smallFont : &font,
+                               Gdiplus::PointF(0, 0), &bounds);
+        return bounds.Width;
+#else
+        auto row = makeLine(value, small);
+        if (!row) return 0;
+        double width = CTLineGetTypographicBounds(row, nullptr, nullptr, nullptr);
+        CFRelease(row);
+        return width;
 #endif
     }
 };

@@ -19,16 +19,27 @@ struct BrainVisionBlock : Block::Impl, DynamicConfig<BrainVision> {
         JST_CHECK(defineInterfaceConfig("playing", "Play",
                                         "Advance in recording time. Turn off to hold this position.",
                                         {{"type", "bool"}}));
+        JST_CHECK(defineInterfaceConfig("paging", "Page by window",
+                                        "Snap to whole windows (epochs) and play one page at a time. "
+                                        "Set Window to 30 s for sleep scoring.",
+                                        {{"type", "bool"}}));
         return defineInterfaceOutput("signal", "EEG", "Calibrated channel-by-sample values in µV.");
     }
     Result create() override {
         JST_CHECK(moduleCreate("reader", config, {}));
+        // The trace view moves the window by posting a seek; the reader applies it here.
+        JST_CHECK(moduleBindConfigEdit("reader", "startSeconds", "startSeconds"));
         return moduleExposeOutput("signal", {"reader", "signal"});
     }
 };
 struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
     std::shared_ptr<Modules::Traces> config = std::make_shared<Modules::Traces>();
     Result configure() override {
+        // Graphs saved before 0.5 used a "waterfall" toggle; it is now a Display choice.
+        if (waterfall) {
+            display = "waterfall";
+            waterfall = false;
+        }
         static_cast<TraceControls &>(*config) = *this;
         return Result::SUCCESS;
     }
@@ -36,24 +47,127 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
         JST_CHECK(
             defineInterfaceInput("signal", "EEG", "Connect the signal output of BrainVision Source."));
         JST_CHECK(defineInterfaceConfig(
+            "montage", "Montage",
+            "Presets fill Channels with derivations for this recording; edit Channels to customize.",
+            {{"type", "dropdown"},
+             {"options", Parser::Sequence{
+                             Parser::Map{{"label", "Custom"}, {"value", "custom"}},
+                             Parser::Map{{"label", "AASM sleep"}, {"value", "aasm"}},
+                             Parser::Map{{"label", "10-20 subset"}, {"value", "1020"}},
+                             Parser::Map{{"label", "Frontal ERP (avg ref)"}, {"value", "frontal"}},
+                         }}}));
+        JST_CHECK(defineInterfaceConfig(
             "channels", "Channels",
-            "Comma-separated labels in display order. Empty selects the first eight.",
+            "Comma-separated rows in display order: Name, A-B (bipolar), A-avg (average reference) or "
+            "A-(B+C)/2, optionally tagged :eog, :emg, :ecg or :misc. Empty selects the first eight.",
             {{"type", "text"}}));
-        JST_CHECK(defineInterfaceConfig("waterfall", "Spectral waterfall",
-                                        "Show time-frequency power for the current recording window.",
-                                        {{"type", "bool"}}));
-        JST_CHECK(defineInterfaceConfig("allChannels", "All-channel grid",
-                                        "In waterfall mode, show every channel. Click a tile to expand it.",
-                                        {{"type", "bool"}}));
+        JST_CHECK(defineInterfaceConfig(
+            "display", "Display",
+            "Traces over time, a time-frequency waterfall, or averaged power spectra (PSD) of the "
+            "displayed rows over the window.",
+            {{"type", "dropdown"},
+             {"options", Parser::Sequence{
+                             Parser::Map{{"label", "Traces"}, {"value", "traces"}},
+                             Parser::Map{{"label", "Spectral waterfall"}, {"value", "waterfall"}},
+                             Parser::Map{{"label", "Power spectrum (PSD)"}, {"value", "psd"}},
+                         }}}));
+        if (candidate()->display == "traces") {
+            JST_CHECK(defineInterfaceConfig(
+                "overview", "Recording overview",
+                "Strip above the traces: 0–25 Hz spectrogram of the whole recording (4 s multitaper "
+                "windows, mean of up to six EEG rows), computed in the background. Click it to go there.",
+                {{"type", "bool"}}));
+        }
+        if (candidate()->display == "waterfall") {
+            JST_CHECK(defineInterfaceConfig("allChannels", "All-channel grid",
+                                            "Show every channel. Click a tile to expand it.",
+                                            {{"type", "bool"}}));
+        }
+        if (candidate()->display == "waterfall") {
+            JST_CHECK(defineInterfaceConfig(
+                "estimator", "Spectral estimate",
+                "Multitaper (3 DPSS tapers, NW 2) gives the least speckle; Welch averages three "
+                "half-length Hann segments; Hann is a single periodogram.",
+                {{"type", "dropdown"},
+                 {"options", Parser::Sequence{
+                                 Parser::Map{{"label", "Multitaper"}, {"value", "multitaper"}},
+                                 Parser::Map{{"label", "Welch"}, {"value", "welch"}},
+                                 Parser::Map{{"label", "Single Hann"}, {"value", "hann"}},
+                             }}}));
+        }
+        if (candidate()->display == "waterfall" || (candidate()->display == "traces" && candidate()->overview)) {
+        JST_CHECK(defineInterfaceConfig(
+            "scale", "Power scale",
+            "Absolute dB re 1 µV²/Hz, or dB relative to each channel's median spectrum over the "
+            "window, which removes the 1/f slope.",
+            {{"type", "dropdown"},
+             {"options", Parser::Sequence{
+                             Parser::Map{{"label", "Absolute dB"}, {"value", "absolute"}},
+                             Parser::Map{{"label", "Relative to median"}, {"value", "relative"}},
+                         }}}));
+        }
+        if (candidate()->display != "traces") {
+            JST_CHECK(defineInterfaceConfig("maxHz", "Max frequency",
+                                            "Upper frequency of spectral displays, capped at Nyquist. "
+                                            "25 Hz covers most sleep activity.",
+                                            {{"type", "float"}, {"precision", 1}, {"unit", "Hz"}}));
+            JST_CHECK(defineInterfaceConfig("bandGuides", "Band guides",
+                                            "Mark δ 0.5–4, θ 4–8, α 8–12, σ 11–16 and β 16–30 Hz.",
+                                            {{"type", "bool"}}));
+        }
+        JST_CHECK(defineInterfaceConfig(
+            "events", "Events",
+            "Comma-separated marker types or descriptions to show, e.g. Stimulus,R  1 or T1,T2. Empty "
+            "shows all. In the view, press N or P to jump to the next or previous shown event.",
+            {{"type", "text"}}));
         JST_CHECK(defineInterfaceConfig("spanUV", "Row span",
                                         "Full vertical voltage range of each trace.",
                                         {{"type", "float"}, {"unit", "µV"}}));
-        return defineInterfaceConfig("center", "Center traces",
-                                     "Subtract each visible channel’s window median for display.",
-                                     {{"type", "bool"}});
+        JST_CHECK(defineInterfaceConfig("eogSpanUV", "EOG row span",
+                                        "Vertical range of EOG rows (LOc, ROc, E1, E2 or :eog).",
+                                        {{"type", "float"}, {"unit", "µV"}}));
+        JST_CHECK(defineInterfaceConfig("emgSpanUV", "EMG row span",
+                                        "Vertical range of EMG rows (Chin, EMG or :emg).",
+                                        {{"type", "float"}, {"unit", "µV"}}));
+        JST_CHECK(defineInterfaceConfig("negativeUp", "Negative up",
+                                        "Plot negative voltage upward, as in clinical EEG and many ERP figures.",
+                                        {{"type", "bool"}}));
+        JST_CHECK(defineInterfaceConfig("center", "Center traces",
+                                        "Subtract each visible channel’s window median for display.",
+                                        {{"type", "bool"}}));
+        JST_CHECK(defineInterfaceConfig(
+            "filter", "Display filter",
+            "Zero-phase filtering of the traces only. Sleep uses 0.3–35 Hz for EEG/EOG and 10–100 Hz "
+            "for EMG. Readouts and the output tensor stay raw.",
+            {{"type", "dropdown"},
+             {"options", Parser::Sequence{
+                             Parser::Map{{"label", "Raw"}, {"value", "raw"}},
+                             Parser::Map{{"label", "Sleep (AASM)"}, {"value", "sleep"}},
+                             Parser::Map{{"label", "ERP 0.1–30 Hz"}, {"value", "erp"}},
+                             Parser::Map{{"label", "Custom"}, {"value", "custom"}},
+                         }}}));
+        if (candidate()->filter == "custom") {
+            JST_CHECK(defineInterfaceConfig("highpassHz", "High-pass",
+                                            "Custom high-pass cutoff. 0 disables it.",
+                                            {{"type", "float"}, {"precision", 2}, {"unit", "Hz"}}));
+            JST_CHECK(defineInterfaceConfig("lowpassHz", "Low-pass",
+                                            "Custom low-pass cutoff. 0 disables it.",
+                                            {{"type", "float"}, {"precision", 1}, {"unit", "Hz"}}));
+        }
+        return defineInterfaceConfig("notch", "Line-noise notch",
+                                     "Mains notch for filtered views (Sleep, ERP and Custom).",
+                                     {{"type", "dropdown"},
+                                      {"options", Parser::Sequence{
+                                                      Parser::Map{{"label", "Off"}, {"value", "off"}},
+                                                      Parser::Map{{"label", "50 Hz"}, {"value", "50"}},
+                                                      Parser::Map{{"label", "60 Hz"}, {"value", "60"}},
+                                                  }}});
     }
     Result create() override {
-        return moduleCreate("traces", config, {{"signal", inputs().at("signal")}});
+        JST_CHECK(moduleCreate("traces", config, {{"signal", inputs().at("signal")}}));
+        // Montage presets write their derivations into Channels (and editing reverts to Custom).
+        JST_CHECK(moduleBindConfigEdit("traces", "channels", "channels"));
+        return moduleBindConfigEdit("traces", "montage", "montage");
     }
 };
 JST_REGISTER_BLOCK(BrainVisionBlock, {"eeg_brainvision_source"});

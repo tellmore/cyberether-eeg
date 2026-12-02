@@ -25,6 +25,8 @@ int main(int argc, char** argv) try {
     ok(instance->flowgraphCreate("eegtest", {}, graph), "create graph");
     ok(graph->importFromFile(argv[2]), "import graph");
     ok(graph->blockReconfigure("recording", {{"filepath", std::string(argv[3])}}), "open synthetic recording");
+    // Fixed-coordinate checks below assume the plot starts at y=69; the overview is tested last.
+    ok(graph->blockReconfigure("traces", {{"overview", false}}), "overview off");
     ok(instance->start(), "start instance");
     auto compute = [&] { for (int i=0;i<3;++i) ok(graph->compute(), "compute"); };
     auto state = [&](const char* name) {
@@ -61,18 +63,74 @@ int main(int argc, char** argv) try {
     }
     require(cyan>1000, "visible cyan waveforms");
     require(amber>400, "event marker at 2 seconds");
-    ok(graph->blockReconfigure("traces", {{"waterfall",true}}), "waterfall on");
+    // Display filter: a 7 Hz low-pass flattens C3 (10 Hz tone) but keeps O1 (5 Hz tone).
+    auto rowSpan=[&](const std::vector<U8>& px, int row, int rowsShown) {
+        int y0=69+(660-69)*row/rowsShown, y1=69+(660-69)*(row+1)/rowsShown, low=y1, high=y0;
+        for(int y=y0;y<y1;++y) for(int x=300;x<1000;++x) {
+            auto p=&px[(y*1280+x)*4];
+            if(p[0]<160 && p[1]>175 && p[2]>165) { low=std::min(low,y); high=std::max(high,y); }
+        }
+        return high-low;
+    };
+    require(rowSpan(pixels,0,4)>100, "raw C3 tone spans its row");
+    ok(graph->blockReconfigure("traces", {{"filter",std::string("custom")},{"highpassHz",F64{0.5}},{"lowpassHz",F64{7}}}), "custom filter");
+    auto filtered=capture("-filtered");
+    require(rowSpan(filtered,0,4)<20, "7 Hz low-pass removes the 10 Hz tone");
+    require(rowSpan(filtered,3,4)>100, "7 Hz low-pass keeps the 5 Hz tone");
+    require(std::abs(tensor.data<F32>()[25]-100.f) < .001, "output tensor stays raw");
+    ok(graph->blockReconfigure("traces", {{"filter",std::string("sleep")},{"notch",std::string("60")}}), "sleep preset");
+    require(rowSpan(capture("-sleep"),0,4)>100, "sleep preset keeps the 10 Hz tone");
+    ok(graph->blockReconfigure("traces", {{"filter",std::string("raw")},{"notch",std::string("off")}}), "raw again");
+    // Montage expressions: C3-C3 is flat; C3 alone spans its row.
+    ok(graph->blockReconfigure("traces", {{"channels",std::string("C3-C3, C3, Cz-avg, O1:eog")}}), "derivations");
+    auto derived=capture("-derived");
+    require(rowSpan(derived,0,4)<8 && rowSpan(derived,1,4)>100, "bipolar self-derivation is flat");
+    // Negative up mirrors a single row about its baseline (364.5).
+    auto centroid=[&](const std::vector<U8>& px){ double sum=0; int n=0;
+        for(int y=69;y<660;++y) for(int x=300;x<303;++x){ auto p=&px[(y*1280+x)*4]; if(p[0]<160&&p[1]>175&&p[2]>165){sum+=y;++n;} }
+        return n? sum/n : 0.0; };
+    ok(graph->blockReconfigure("traces", {{"channels",std::string("C3")},{"spanUV",F64{400}}}), "one row");
+    double up=centroid(capture("-posup"));
+    ok(graph->blockReconfigure("traces", {{"negativeUp",true}}), "negative up");
+    double down=centroid(capture("-negup"));
+    require(up>0 && down>0 && std::abs(up+down-729)<6 && std::abs(up-down)>10, "negative up mirrors the trace");
+    ok(graph->blockReconfigure("traces", {{"negativeUp",false},{"spanUV",F64{200}}}), "positive up");
+    // A montage preset writes its expression into Channels; editing Channels reverts to Custom.
+    ok(graph->blockReconfigure("traces", {{"montage",std::string("frontal")}}), "frontal preset");
+    for(int i=0;i<3;++i){ compute(); ok(instance->present(),"present"); }
+    require(std::any_cast<std::string>(state("traces").config.at("channels"))=="C3-avg, Cz-avg, C4-avg", "preset fills Channels");
+    ok(graph->blockReconfigure("traces", {{"channels",std::string("C3,Cz,C4,O1")}}), "edit channels");
+    for(int i=0;i<3;++i){ compute(); ok(instance->present(),"present"); }
+    require(std::any_cast<std::string>(state("traces").config.at("montage"))=="custom", "editing reverts to Custom");
+    ok(graph->blockReconfigure("traces", {{"waterfall",true}}), "legacy waterfall toggle");
+    require(std::any_cast<std::string>(state("traces").config.at("display"))=="waterfall", "legacy toggle migrates to Display");
     auto grid=capture("-grid");
     auto surface=state("traces").surfaces.at(0);
     surface->pushInputEvent(MouseEvent{.type=MouseEventType::Click,.button=MouseButton::Left,.position={.11f,.2f}});
     pixels=capture("-spectrum");
     auto green=[&](int hz){ return pixels[(360*1280+84+(1250-84)*hz/50)*4+1]; };
     require(green(10)>210 && green(30)<80, "spectral peak at 10Hz");
+    // Relative scale: a stationary tone equals its own median, so it maps to the dark centre.
+    ok(graph->blockReconfigure("traces", {{"scale",std::string("relative")}}), "relative dB");
+    pixels=capture("-relative");
+    require(green(10)<60, "relative scale removes the stationary 10 Hz tone");
+    ok(graph->blockReconfigure("traces", {{"scale",std::string("absolute")},{"estimator",std::string("hann")}}), "Hann estimator");
+    pixels=capture("-hann");
+    require(green(10)>210 && green(30)<80, "Hann estimator keeps the 10 Hz peak");
+    ok(graph->blockReconfigure("traces", {{"estimator",std::string("multitaper")}}), "multitaper again");
+    pixels=capture("-spectrum-mt");
     surface->pushInputEvent(MouseEvent{.type=MouseEventType::Click,.button=MouseButton::Left,.position={.5f,.5f}});
     require(capture("-grid-restored")==grid, "expand and restore grid");
     ok(graph->blockReconfigure("recording", {{"startSeconds",F64{5}}}), "seek");
     compute();
     require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==5000, "seek position");
+    // Event navigation: P puts the previous event (2 s) 20% into the window, via the source.
+    surface->pushInputEvent(KeyEvent{.type=KeyEventType::Press,.key=KeyCode::P});
+    for(int i=0;i<3;++i){ ok(instance->present(),"present key"); compute(); }
+    require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==0, "previous event jump");
+    require(std::any_cast<F64>(state("recording").config.at("startSeconds"))==0, "jump updates Seek to");
+    ok(graph->blockReconfigure("recording", {{"startSeconds",F64{5}}}), "seek again");
+    compute();
     ok(graph->blockReconfigure("recording", {{"playing",true}}), "play");
     compute(); std::this_thread::sleep_for(std::chrono::milliseconds(150)); compute();
     require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))>5000, "play advances");
@@ -85,9 +143,74 @@ int main(int argc, char** argv) try {
     compute();
     require(std::any_cast<U64>(tensor.attribute("eegValidFrames"))==1, "last partial window");
     require(std::isnan(tensor.data<F32>()[1]), "EOF NaN padding");
-    ok(graph->blockReconfigure("traces", {{"waterfall",false},{"channels",std::string("C4,C3")}}), "select channels");
+    // Paging: seeks snap to whole windows; arrow keys and End step by pages; play holds a page.
+    auto frameNow=[&]{ return std::any_cast<U64>(tensor.attribute("eegFirstFrame")); };
+    auto key=[&](KeyCode k){ surface->pushInputEvent(KeyEvent{.type=KeyEventType::Press,.key=k});
+        for(int i=0;i<3;++i){ ok(instance->present(),"present key"); compute(); } };
+    ok(graph->blockReconfigure("recording", {{"paging",true},{"startSeconds",F64{13}}}), "paging on");
+    compute();
+    require(frameNow()==10000, "paging snaps 13 s to the 10 s page");
+    key(KeyCode::RightArrow);
+    require(frameNow()==20000, "Right steps one page");
+    key(KeyCode::LeftArrow);
+    require(frameNow()==10000, "Left steps back one page");
+    key(KeyCode::End);
+    require(frameNow()==20000, "End goes to the last page");
+    key(KeyCode::Home);
+    require(frameNow()==0, "Home goes to the first page");
+    ok(graph->blockReconfigure("recording", {{"playing",true}}), "paged play");
+    compute(); std::this_thread::sleep_for(std::chrono::milliseconds(150)); compute();
+    require(frameNow()==0, "paged play holds a page until its duration passes");
+    ok(graph->blockReconfigure("recording", {{"playing",false},{"paging",false}}), "paging off");
+    compute();
+    // PSD: the C3 curve (10 Hz tone) peaks at 10 Hz; plot spans x 84..1100 for 0..50 Hz.
+    ok(graph->blockReconfigure("traces", {{"display",std::string("psd")},{"channels",std::string("C3,Cz")}}), "PSD view");
+    ok(graph->blockReconfigure("recording", {{"startSeconds",F64{0}}}), "seek start for PSD");
+    compute();
+    auto psd=capture("-psd");
+    int peakX=-1, peakY=10000;
+    for(int y=69;y<660;++y) for(int x=85;x<1100;++x) {
+        auto p=&psd[(y*1280+x)*4];
+        if(p[0]<160 && p[1]>175 && p[2]>165 && y<peakY) { peakY=y; peakX=x; }
+    }
+    require(std::abs(peakX-(84+1016/5))<12, "PSD peak at 10 Hz");
+    ok(graph->blockReconfigure("traces", {{"display",std::string("traces")},{"channels",std::string("C4,C3")}}), "select channels");
     capture("-eof");
+    // Overview strip (y 38..98, 0..25 Hz, low at bottom): the mean of C3/Cz/C4/O1 has tones at
+    // 5/10/15/20 Hz, so 10 Hz is bright and 12.5 Hz dark. Clicking mid-strip centres 15 s.
+    ok(graph->blockReconfigure("traces", {{"overview", true},{"channels",std::string("")}}), "overview on");
+    for(int i=0;i<40;++i){ ok(instance->present(),"present overview"); std::this_thread::sleep_for(std::chrono::milliseconds(25)); }
+    auto strip=capture("-overview");
+    auto stripGreen=[&](double hz){ int y=int(98-hz/25*60); return int(strip[(y*1280+667)*4+1]); };
+    require(stripGreen(10)>stripGreen(12.5)+80, "overview shows the 10 Hz band");
+    ok(graph->blockReconfigure("recording", {{"startSeconds",F64{0}}}), "seek start");
+    compute();
+    surface->pushInputEvent(MouseEvent{.type=MouseEventType::Click,.button=MouseButton::Left,.position={(84+0.5f*1166)/1280.f,60/720.f}});
+    for(int i=0;i<3;++i){ ok(instance->present(),"present click"); compute(); }
+    require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==10000, "overview click centres the window");
+    // A 2x (Retina/HiDPI) node of 1280 x 720 points: the surface follows the framebuffer size and
+    // the layout is unchanged in points, so every coordinate doubles in pixels.
+    SurfaceEvent resize;
+    resize.type=SurfaceEventType::Resize;
+    resize.size={2560,1440};
+    resize.scale=2;
+    surface->pushSurfaceEvent(resize);
+    ok(graph->blockReconfigure("recording", {{"startSeconds",F64{0}}}), "seek start");
+    compute();
+    for(int i=0;i<4;++i) ok(instance->present(),"present resized");
+    {
+        auto texture = state("traces").surfaces.at(0)->manifests().at(0).surface;
+        Extent2D<U64> size;
+        std::vector<U8> big;
+        ok(graph->view().capture(texture,size,big), "capture resized texture");
+        require(size.x==2560 && size.y==1440 && big.size()==2560*1440*4, "surface follows the view size");
+        auto bigGreen=[&](double hz){ int y=int(2*(98-hz/25*60)); return int(big[(size_t(y)*2560+2*667)*4+1]); };
+        require(bigGreen(10)>bigGreen(12.5)+80, "resized overview shows the 10 Hz band");
+    }
+    surface->pushInputEvent(MouseEvent{.type=MouseEventType::Click,.button=MouseButton::Left,.position={(84+0.5f*1166)/1280.f,60/720.f}});
+    for(int i=0;i<3;++i){ ok(instance->present(),"present click"); compute(); }
+    require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==10000, "resized overview click centres the window");
     ok(instance->stop(), "stop");
     ok(instance->destroy(), "destroy");
-    std::cout << "PASS: plugin, calibration, traces, event timing, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF.\n";
+    std::cout << "PASS: plugin, calibration, traces, event timing, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
 } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }

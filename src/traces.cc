@@ -1,15 +1,24 @@
 #include "plugin.hh"
 #include <jetstream/detail/module_impl.hh>
+#include <jetstream/flowgraph_environment.hh>
 #include <jetstream/render/base/window.hh>
 #include <jetstream/render/base/texture.hh>
+#include <jetstream/render/base/surface.hh>
+#include <jetstream/render/components/image.hh>
 #ifdef JST_OS_MAC
 #include <jetstream/render/devices/metal/texture.hh>
+#include <jetstream/render/devices/metal/surface.hh>
 #endif
 #include <jetstream/registry.hh>
 #include <jetstream/runtime_context_native_cpu.hh>
 #include <jetstream/scheduler_context.hh>
+#include "brainvision.hh"
 #include "canvas.hh"
 #include "fft.hh"
+#include "events.hh"
+#include "montage.hh"
+#include "overview.hh"
+#include "spectral.hh"
 #include <bit>
 #include <array>
 #include <map>
@@ -17,12 +26,22 @@
 #include <numbers>
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <numeric>
+#include <optional>
 #include <sstream>
 
 namespace Jetstream::Modules {
 namespace {
-constexpr int width = 1280, height = 720, left = 84, right = 1250, top = 69, bottom = 660;
+// Layout in points. The right and bottom edges follow the view size (see TraceView::applySize);
+// at the default 1280 x 720 they are 1250 and 660.
+constexpr int left = 84, plotTop = 69, rightMargin = 30, bottomMargin = 60;
+// Smallest layout in points; smaller views are drawn at a reduced scale instead.
+constexpr double minWidth = 1180, minHeight = 520;
+// Backing store capacity in device pixels. Larger views are rendered at a lower resolution and stretched.
+constexpr U64 maxPixelWidth = 3840, maxPixelHeight = 2160;
+// Overview strip (traces display): whole recording, 0–25 Hz, between the header and event lanes.
+constexpr int stripTop = 38, stripBottom = 98, overviewShift = 66;
 
 void line(EEG::Canvas* ctx, double x, double y, double x2, double y2) {
     ctx->moveTo(x, y);
@@ -31,28 +50,6 @@ void line(EEG::Canvas* ctx, double x, double y, double x2, double y2) {
 void label(EEG::Canvas* ctx, double x, double y, const std::string& value) {
     ctx->text(x, y, value);
 }
-std::vector<size_t> selectChannels(const std::vector<std::string> &names, const std::string &selection) {
-    std::vector<size_t> result;
-    if (selection.empty()) {
-        result.resize(std::min<size_t>(8, names.size()));
-        std::iota(result.begin(), result.end(), 0);
-        return result;
-    }
-    std::stringstream stream(selection);
-    for (std::string item; std::getline(stream, item, ',');) {
-        auto a = item.find_first_not_of(" \t"), b = item.find_last_not_of(" \t");
-        auto query = a == item.npos ? "" : item.substr(a, b - a + 1);
-        auto it = std::find(names.begin(), names.end(), query);
-        if (it == names.end()) {
-            throw std::runtime_error("Unknown EEG channel: " + query);
-        }
-        result.push_back(it - names.begin());
-    }
-    if (result.empty() || result.size() > 24) {
-        throw std::runtime_error("Select between 1 and 24 channels per view.");
-    }
-    return result;
-}
 template <typename T> T attribute(const Tensor &tensor, const char *key) {
     auto value = tensor.attribute(key);
     auto ptr = std::any_cast<T>(&value);
@@ -60,6 +57,18 @@ template <typename T> T attribute(const Tensor &tensor, const char *key) {
         throw std::runtime_error(std::string("Missing EEG tensor attribute: ") + key);
     }
     return *ptr;
+}
+template <typename T> std::optional<T> optionalAttribute(const Tensor &tensor, const char *key) {
+    auto value = tensor.attribute(key);
+    auto ptr = std::any_cast<T>(&value);
+    return ptr ? std::optional<T>(*ptr) : std::nullopt;
+}
+// Major tick spacing in seconds giving at most about eight labels across the window.
+double majorStep(double duration) {
+    for (double step : {0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0}) {
+        if (duration / step <= 8) return step;
+    }
+    return 7200;
 }
 std::vector<std::string> labelList(const Tensor &tensor, const char *key) {
     std::vector<std::string> result;
@@ -72,27 +81,394 @@ std::vector<std::string> labelList(const Tensor &tensor, const char *key) {
 
 struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext, Scheduler::Context {
     Tensor input;
-    std::vector<std::string> names, eventNames;
+    std::vector<std::string> names, eventNames, eventTypes, eventDescriptions;
+    std::vector<EEG::Color> eventColors;
+    std::vector<bool> eventShown;
+    std::string seekKey;
+    std::optional<double> clockStart; // wall-clock seconds of day at recording frame 0
+    int top = plotTop;                // plot top; lower when the overview strip is shown
+    std::string sourcePath;
+    std::unique_ptr<EEG::Overview> overviewJob;
+    std::string overviewKey;
+    std::vector<uint8_t> overviewImage; // cached RGBA strip
+    size_t overviewImageDone = SIZE_MAX;
+    int overviewImageWidth = 0, overviewImageHeight = 0; // device pixels
+    std::string overviewImageScale;
+    const EEG::Overview *overviewImageJob = nullptr;
     std::vector<U64> positions, lengths, eventChannels;
-    std::vector<size_t> selected;
-    std::vector<uint8_t> pixels;
-    std::shared_ptr<Render::Texture> texture;
+    std::vector<size_t> selected, averaged; // channels read by rows; channels in the common average
+    // The view is laid out in points (width x height) and drawn at pixelScale device pixels per
+    // point into the top-left pixelWidth x pixelHeight of `pixels` (a maxPixelWidth-wide texture).
+    // An Image component scales that region onto a surface that follows the node's size.
+    int width = 1280, height = 720, right = 1250, bottom = 660;
+    int pixelWidth = 1280, pixelHeight = 720;
+    double pixelScale = 1;
+    Extent2D<U64> framebufferSize{1280, 720};
+    F32 surfaceScale = 1;
+    std::vector<uint8_t> pixels, tilePixels;
+    std::shared_ptr<Render::Texture> texture, framebufferTexture;
+    std::shared_ptr<Render::Surface> renderSurface;
+    std::shared_ptr<Render::Components::Image> imageComponent;
     std::unique_ptr<EEG::Canvas> context;
     double rate = 0;
     U64 frames = 0;
     double mouseX = -1, mouseY = -1;
     bool redraw = true;
     int expanded = -1;
-    std::map<U64, std::vector<uint8_t>> spectra;
-    size_t cachedN = 0;
-    int columns() const { return static_cast<int>(std::ceil(std::sqrt(names.size()))); }
-    int rows() const { return (names.size() + columns() - 1) / columns(); }
+    std::map<U64, std::vector<float>> spectra; // per row start: dB for [channel][bin]
+    size_t cachedN = 0, cachedBins = 0;
+    std::unique_ptr<EEG::RowEstimator> rowEstimator;
+    EEG::RowEstimator::Method cachedMethod = EEG::RowEstimator::Method::Multitaper;
+
+    std::string estimatorLabel(size_t n) const {
+        const double seconds = n / rate;
+        switch (EEG::RowEstimator::parse(estimator)) {
+        case EEG::RowEstimator::Method::Hann: return jst::fmt::format("Hann, {:.2f} s", seconds);
+        case EEG::RowEstimator::Method::Welch: return jst::fmt::format("Welch 3 × {:.2f} s", seconds / 2);
+        default: return jst::fmt::format("multitaper NW 2, 3 tapers, {:.2f} s", seconds);
+        }
+    }
+    // Sequential ramp for absolute power; diverging blue–dark–amber for relative power.
+    static EEG::Color waterfallColor(double t, bool diverging) {
+        if (!diverging) {
+            return {std::clamp(2 * t - .8, 0., 1.), std::min(1., 1.4 * t), .15 + .65 * std::sin(std::numbers::pi * t)};
+        }
+        static const std::array<EEG::Color, 5> stops{{
+            {.30, .65, 1.0}, {.12, .32, .62}, {.07, .09, .12}, {.78, .30, .22}, {1.0, .82, .35}}};
+        const double x = std::clamp(t, 0., 1.) * 4;
+        const size_t i = std::min<size_t>(3, size_t(x));
+        const double f = x - double(i);
+        return {stops[i].r + (stops[i + 1].r - stops[i].r) * f, stops[i].g + (stops[i + 1].g - stops[i].g) * f,
+                stops[i].b + (stops[i + 1].b - stops[i].b) * f};
+    }
+    // Display rows: a label, a linear combination of recording channels, and a signal kind.
+    using Row = EEG::RowSpec;
+    std::vector<Row> rows;
+    // Own reader for context around the window, so filters settle before the visible edge.
+    std::unique_ptr<eeg::Recording> reader;
+    std::vector<std::vector<float>> shown, raw; // per row, `valid` samples
+    std::vector<float> contextBefore, contextAfter; // waterfall: recording just outside the window
+    std::vector<EEG::FilterSpec> rowFilters;
+    U64 settings = 1, cachedSettings = 0, cachedFirst = 0, cachedValid = 0;
+
+    EEG::FilterSpec customFilter() const {
+        return {highpassHz, lowpassHz, notch == "50" ? 50.0 : notch == "60" ? 60.0 : 0.0};
+    }
+    // Parses the Channels expression into rows and records the channels they read.
+    void buildRows(const std::string &expression) {
+        auto parsed = EEG::parseMontage(expression, names);
+        rows = std::move(parsed);
+        selected.clear();
+        for (const auto &row : rows) {
+            for (auto [c, w] : row.terms) {
+                if (std::find(selected.begin(), selected.end(), c) == selected.end()) selected.push_back(c);
+            }
+        }
+        averaged.clear();
+        for (size_t c = 0; c < names.size(); ++c) {
+            if (EEG::inferKind(names[c]) == EEG::Kind::EEG) averaged.push_back(c);
+        }
+    }
+    double rowSpan(const Row &row) const {
+        return row.kind == EEG::Kind::EOG ? eogSpanUV : row.kind == EEG::Kind::EMG ? emgSpanUV : spanUV;
+    }
+    static EEG::Color kindColor(EEG::Kind kind) {
+        switch (kind) {
+        case EEG::Kind::EOG: return {.74, .62, 1.0};
+        case EEG::Kind::EMG: return {.84, .86, .40};
+        case EEG::Kind::ECG: return {.98, .55, .50};
+        case EEG::Kind::Misc: return {.70, .74, .78};
+        default: return {.43, .86, .81};
+        }
+    }
+    // "150 µV per row", or per kind when rows mix kinds: "EEG 150 · EOG 300 µV/row".
+    std::string spanLabel() const {
+        std::vector<EEG::Kind> kinds;
+        for (const auto &row : rows) {
+            if (std::find(kinds.begin(), kinds.end(), row.kind) == kinds.end()) kinds.push_back(row.kind);
+        }
+        if (kinds.size() == 1 && rowSpan(rows.front()) == spanUV) {
+            return jst::fmt::format("{:g} µV per row", spanUV);
+        }
+        std::string text;
+        for (auto k : {EEG::Kind::EEG, EEG::Kind::EOG, EEG::Kind::EMG, EEG::Kind::ECG, EEG::Kind::Misc}) {
+            if (std::find(kinds.begin(), kinds.end(), k) == kinds.end()) continue;
+            Row probe;
+            probe.kind = k;
+            std::string name = EEG::kindName(k);
+            std::transform(name.begin(), name.end(), name.begin(), [](unsigned char ch) { return char(std::toupper(ch)); });
+            text += (text.empty() ? "" : " · ") + name + jst::fmt::format(" {:g}", rowSpan(probe));
+        }
+        return text + " µV/row";
+    }
+    std::string filterLabel() const {
+        if (filter == "raw") {
+            return "unfiltered";
+        }
+        auto band = [&](const EEG::FilterSpec &f) {
+            auto e = EEG::effective(f, rate);
+            if (e.highpassHz && e.lowpassHz) return jst::fmt::format("{:g}–{:g} Hz", e.highpassHz, e.lowpassHz);
+            if (e.highpassHz) return jst::fmt::format("HP {:g} Hz", e.highpassHz);
+            if (e.lowpassHz) return jst::fmt::format("LP {:g} Hz", e.lowpassHz);
+            return std::string("no band filter");
+        };
+        auto custom = customFilter();
+        std::string text = filter == "sleep" ? "Sleep " : filter == "erp" ? "ERP " : "";
+        text += band(EEG::presetFilter(filter, EEG::Kind::EEG, custom));
+        if (filter == "sleep" && std::any_of(rows.begin(), rows.end(), [](auto &r) { return r.kind == EEG::Kind::EMG; })) {
+            text += ", EMG " + band(EEG::presetFilter(filter, EEG::Kind::EMG, custom));
+        }
+        if (auto n = EEG::effective(custom, rate).notchHz) {
+            text += jst::fmt::format(" · notch {:g}", n);
+        }
+        return text;
+    }
+    // Derive, pad and filter each row once per window or settings change; hover reuses it.
+    void prepareRows(U64 first, U64 valid, U64 stride) {
+        if (cachedSettings == settings && cachedFirst == first && cachedValid == valid && shown.size() == rows.size()) {
+            return;
+        }
+        rowFilters.clear();
+        size_t pad = 0;
+        for (const auto &row : rows) {
+            rowFilters.push_back(EEG::presetFilter(filter, row.kind, customFilter()));
+            pad = std::max(pad, EEG::settlingSamples(rowFilters.back(), rate));
+        }
+        U64 left = 0, right = 0;
+        std::vector<float> before, after;
+        if (reader && pad) {
+            left = std::min<U64>(pad, first);
+            right = std::min<U64>(pad, frames - std::min(frames, first + valid));
+            try {
+                before.resize(left * names.size());
+                after.resize(right * names.size());
+                if (left) reader->read(first - left, left, before.data());
+                if (right) reader->read(first + valid, right, after.data());
+            } catch (const std::exception &e) {
+                JST_WARN("[EEG] Filtering without context: {}", e.what());
+                reader.reset();
+                left = right = 0;
+            }
+        }
+        const auto *window = input.data<F32>();
+        auto sample = [&](size_t c, size_t j) -> float {
+            return j < left ? before[c * left + j]
+                   : j < left + valid ? window[c * stride + j - left]
+                                      : after[c * right + j - left - valid];
+        };
+        std::vector<double> average;
+        if (std::any_of(rows.begin(), rows.end(), [](const Row &r) { return r.minusAverage; }) && !averaged.empty()) {
+            average.assign(left + valid + right, 0.0);
+            for (size_t j = 0; j < average.size(); ++j) {
+                double sum = 0;
+                for (size_t c : averaged) sum += sample(c, j);
+                average[j] = sum / double(averaged.size());
+            }
+        }
+        shown.assign(rows.size(), {});
+        raw.assign(rows.size(), {});
+        for (size_t r = 0; r < rows.size(); ++r) {
+            std::vector<double> x(left + valid + right);
+            double previous = 0;
+            for (size_t j = 0; j < x.size(); ++j) {
+                double sum = 0;
+                for (auto [c, weight] : rows[r].terms) {
+                    sum += weight * sample(c, j);
+                }
+                if (rows[r].minusAverage && !average.empty()) {
+                    sum -= average[j];
+                }
+                // Hold the last finite value across gaps so they do not ring through the filter.
+                x[j] = std::isfinite(sum) ? (previous = sum) : previous;
+            }
+            raw[r].resize(valid);
+            for (size_t j = 0; j < valid; ++j) {
+                raw[r][j] = float(x[left + j]);
+            }
+            if (rowFilters[r].active()) {
+                EEG::filtfilt(EEG::design(rowFilters[r], rate), x, pad - left, pad - right);
+            }
+            shown[r].resize(valid);
+            for (size_t j = 0; j < valid; ++j) {
+                shown[r][j] = float(x[left + j]);
+            }
+        }
+        cachedSettings = settings;
+        cachedFirst = first;
+        cachedValid = valid;
+    }
+
+    void filterEvents() {
+        eventShown = EEG::markerFilter(events, eventTypes, eventDescriptions, eventNames);
+    }
+    // An event applies to the view if it is shown, global, or on a channel in some row.
+    bool eventApplies(size_t i) const {
+        if (!eventShown[i]) {
+            return false;
+        }
+        if (!eventChannels[i]) {
+            return true;
+        }
+        for (const auto &row : rows) {
+            for (auto [c, w] : row.terms) {
+                if (c == eventChannels[i] - 1) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    std::string eventText(size_t i) const {
+        if (eventTypes[i] == "New Segment") {
+            return "Segment";
+        }
+        return eventDescriptions[i].empty() ? eventTypes[i] : eventDescriptions[i];
+    }
+    // Ask the source to move the window; it applies the request as a "Seek to" edit.
+    void requestSeek(double seconds) {
+        if (seekKey.empty() || !environment()) {
+            return;
+        }
+        const U64 serial = std::chrono::steady_clock::now().time_since_epoch().count();
+        if (environment()->set(seekKey, Parser::Map{{"seconds", F64(std::max(0.0, seconds))},
+                                                     {"serial", serial}}) == Result::SUCCESS) {
+            NotifyPendingCompute();
+        }
+    }
+    // Jump so the next/previous shown event sits 20% into the window, leaving a baseline.
+    void jumpToEvent(bool forward) {
+        const U64 first = attribute<U64>(input, "eegFirstFrame"), stride = input.shape()[1];
+        const double anchor = first + 0.2 * stride;
+        std::optional<U64> target;
+        for (size_t i = 0; i < positions.size(); ++i) {
+            if (!eventApplies(i) || eventTypes[i] == "New Segment") {
+                continue;
+            }
+            const double p = double(positions[i]);
+            if (forward && p > anchor + 0.5 && (!target || positions[i] < *target)) {
+                target = positions[i];
+            }
+            if (!forward && p < anchor - 0.5 && (!target || positions[i] > *target)) {
+                target = positions[i];
+            }
+        }
+        if (target) {
+            requestSeek((double(*target) - 0.2 * stride) / rate);
+        }
+    }
+
+    // N/P: events. Left/Right and PageUp/PageDown: one window (one epoch when paging).
+    // Home/End: first and last page.
+    void handleKey(KeyCode key) {
+        const U64 first = attribute<U64>(input, "eegFirstFrame"), stride = input.shape()[1];
+        switch (key) {
+        case KeyCode::N: jumpToEvent(true); break;
+        case KeyCode::P: jumpToEvent(false); break;
+        case KeyCode::RightArrow:
+        case KeyCode::PageDown:
+            if (first + stride < frames) requestSeek(double(first + stride) / rate);
+            break;
+        case KeyCode::LeftArrow:
+        case KeyCode::PageUp: requestSeek(double(first > stride ? first - stride : 0) / rate); break;
+        case KeyCode::Home: requestSeek(0); break;
+        case KeyCode::End: requestSeek(double((frames - 1) / stride * stride) / rate); break;
+        default: break;
+        }
+    }
+    std::string clockAt(double frame) const {
+        return clockStart ? EEG::clockText(*clockStart + frame / rate) : "";
+    }
+
+    // Spans behind the traces, then onset lines and labels in two collision-free lanes.
+    void drawEventSpans(U64 first, U64 valid, U64 stride) {
+        auto ctx = context.get();
+        for (size_t i = 0; i < positions.size(); ++i) {
+            if (lengths[i] <= 1 || !eventApplies(i) || positions[i] >= first + valid ||
+                positions[i] + lengths[i] <= first) {
+                continue;
+            }
+            const auto &c = eventColors[i];
+            const double x0 = left + double(std::max(first, positions[i]) - first) * (right - left) / stride;
+            const double x1 =
+                left + double(std::min(first + valid, positions[i] + lengths[i]) - first) * (right - left) / stride;
+            ctx->fillColor(c.r, c.g, c.b, 0.10);
+            ctx->fillRect(x0, top, x1 - x0, bottom - top);
+            ctx->fillColor(c.r, c.g, c.b, 0.85);
+            ctx->fillRect(x0, top - 3, x1 - x0, 3);
+        }
+    }
+    void drawEventMarks(U64 first, U64 valid, U64 stride) {
+        auto ctx = context.get();
+        std::array<double, 2> laneEnd{-1e9, -1e9};
+        for (size_t i = 0; i < positions.size(); ++i) {
+            if (!eventApplies(i) || positions[i] >= first + valid || positions[i] + lengths[i] <= first) {
+                continue;
+            }
+            const auto &c = eventColors[i];
+            const bool onset = positions[i] >= first;
+            const double x = left + double(std::max(first, positions[i]) - first) * (right - left) / stride;
+            if (onset) {
+                ctx->strokeColor(c.r, c.g, c.b, .8);
+                line(ctx, x, top - 3, x, bottom);
+                ctx->stroke();
+            }
+            const auto text = onset ? eventText(i) : "◂ " + eventText(i);
+            const double w = ctx->textWidth(text, true);
+            const double lx = std::min(x + 3., right - w);
+            for (size_t lane = 0; lane < laneEnd.size(); ++lane) {
+                if (lx >= laneEnd[lane] + 6) {
+                    ctx->fillColor(c.r, c.g, c.b, 1);
+                    ctx->text(lx, top - 24 + 14 * lane, text, true);
+                    laneEnd[lane] = lx + w;
+                    break;
+                }
+            }
+        }
+    }
+    // On a waterfall time runs bottom (older) to top; mark onsets across [x0, x1] in [y0, y1].
+    void drawWaterfallEvents(U64 first, U64 valid, U64 stride, int x0, int x1, int y0, int y1, bool labels) {
+        auto ctx = context.get();
+        double labelY = -1e9, labelLeft = x1; // labels at the same height continue leftwards
+        for (size_t i = 0; i < positions.size(); ++i) {
+            if (!eventApplies(i) || positions[i] >= first + valid || positions[i] + lengths[i] <= first) {
+                continue;
+            }
+            const auto &c = eventColors[i];
+            auto y = [&](U64 frame) { return y1 - double(frame - first) * (y1 - y0) / stride; };
+            if (lengths[i] > 1) {
+                const double ya = y(std::min(first + valid, positions[i] + lengths[i])), yb = y(std::max(first, positions[i]));
+                ctx->fillColor(c.r, c.g, c.b, .85);
+                ctx->fillRect(x0 - (labels ? 7 : 3), ya, labels ? 4 : 2, yb - ya);
+            }
+            if (positions[i] < first) {
+                continue;
+            }
+            // A solid band with a dark edge stays visible on any colour-map value.
+            ctx->fillColor(0.03, 0.05, 0.06, .8);
+            ctx->fillRect(x0, y(positions[i]) + 1, x1 - x0, 1);
+            ctx->fillColor(c.r, c.g, c.b, 1);
+            ctx->fillRect(x0, y(positions[i]) - 1, x1 - x0, 2);
+            if (labels) {
+                const auto text = eventText(i);
+                const double w = ctx->textWidth(text, true), ly = y(positions[i]);
+                const double end = std::abs(ly - labelY) < 15 ? labelLeft - 4 : x1;
+                ctx->fillColor(0.055, 0.085, 0.105, .75);
+                ctx->fillRect(end - w - 8, ly - 15, w + 6, 14);
+                ctx->fillColor(c.r, c.g, c.b, 1);
+                ctx->text(end - w - 5, ly - 4, text, true);
+                labelY = ly;
+                labelLeft = end - w - 8;
+            }
+        }
+    }
+    int gridColumns() const { return static_cast<int>(std::ceil(std::sqrt(names.size()))); }
+    int gridRows() const { return (names.size() + gridColumns() - 1) / gridColumns(); }
     void clickWaterfall(double x, double y) {
         if (!allChannels || x < left || x >= right || y < top || y >= bottom) {
             return;
         }
-        int index = int((y - top) * rows() / (bottom - top)) * columns() +
-                    int((x - left) * columns() / (right - left));
+        int index = int((y - top) * gridRows() / (bottom - top)) * gridColumns() +
+                    int((x - left) * gridColumns() / (right - left));
         if (expanded >= 0) {
             expanded = -1;
         } else if (index < int(names.size())) {
@@ -106,8 +482,24 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         return defineInterfaceInput("signal");
     }
     Result validate() override {
-        if (!std::isfinite(candidate()->spanUV) || candidate()->spanUV <= 0) {
-            JST_ERROR("[EEG] Row span must be a positive voltage.");
+        for (double span : {candidate()->spanUV, candidate()->eogSpanUV, candidate()->emgSpanUV}) {
+            if (!std::isfinite(span) || span <= 0) {
+                JST_ERROR("[EEG] Row spans must be positive voltages.");
+                return Result::ERROR;
+            }
+        }
+        const auto &c = *candidate();
+        if (c.display != "traces" && c.display != "waterfall" && c.display != "psd") {
+            JST_ERROR("[EEG] Display must be traces, waterfall or psd.");
+            return Result::ERROR;
+        }
+        if (!std::isfinite(c.maxHz) || c.maxHz <= 0) {
+            JST_ERROR("[EEG] Max frequency must be positive.");
+            return Result::ERROR;
+        }
+        if (!std::isfinite(c.highpassHz) || !std::isfinite(c.lowpassHz) || c.highpassHz < 0 ||
+            c.lowpassHz < 0 || (c.highpassHz > 0 && c.lowpassHz > 0 && c.highpassHz >= c.lowpassHz)) {
+            JST_ERROR("[EEG] Filter cutoffs must be nonnegative, with high-pass below low-pass.");
             return Result::ERROR;
         }
         return Result::SUCCESS;
@@ -125,35 +517,92 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             lengths = attribute<std::vector<U64>>(input, "eegMarkerLengths");
             eventChannels = attribute<std::vector<U64>>(input, "eegMarkerChannels");
             eventNames = labelList(input, "eegMarkerLabels");
+            eventTypes = labelList(input, "eegMarkerTypes");
+            eventDescriptions = labelList(input, "eegMarkerDescriptions");
+            seekKey = attribute<std::string>(input, "eegSeekKey");
+            if (auto date = optionalAttribute<std::string>(input, "eegClockDate")) {
+                EEG::ClockDate parsed;
+                auto frame = optionalAttribute<U64>(input, "eegClockFrame");
+                if (frame && EEG::parseMarkerDate(*date, parsed)) {
+                    clockStart = parsed.secondsOfDay - double(*frame) / rate;
+                }
+            }
             if (names.size() != input.shape()[0] || !frames || !std::isfinite(rate) || rate <= 0 ||
                 positions.size() != lengths.size() || positions.size() != eventChannels.size() ||
-                positions.size() != eventNames.size()) {
+                positions.size() != eventNames.size() || positions.size() != eventTypes.size() ||
+                positions.size() != eventDescriptions.size()) {
                 throw std::runtime_error("Inconsistent EEG tensor metadata.");
             }
-            selected = selectChannels(names, channels);
+            // A preset with no channel list yet (e.g. a template) starts from its expansion.
+            buildRows(montage != "custom" && EEG::trim(channels).empty() ? EEG::presetMontage(montage, names) : channels);
+            eventColors = EEG::markerColors(eventTypes, eventDescriptions);
+            filterEvents();
             attribute<U64>(input, "eegFirstFrame");
             attribute<U64>(input, "eegValidFrames");
         } catch (const std::exception &e) {
             JST_ERROR("[EEG] {}", e.what());
             return Result::ERROR;
         }
+        try {
+            sourcePath = attribute<std::string>(input, "eegSourcePath");
+            reader = std::make_unique<eeg::Recording>(sourcePath);
+            if (reader->frames != frames || reader->channels.size() != names.size()) {
+                reader.reset();
+            }
+        } catch (const std::exception &e) {
+            JST_WARN("[EEG] Display filters will reflect at window edges: {}", e.what());
+            reader.reset();
+        }
         return Result::SUCCESS;
     }
     Result reconfigure() override {
+        const auto &next = *candidate();
+        std::string expression = next.channels;
+        // Choosing a preset writes its expression into Channels; editing Channels afterwards
+        // turns the montage back to Custom. Both go through the block so the UI shows them.
+        if (next.montage != montage && next.montage != "custom") {
+            expression = EEG::presetMontage(next.montage, names);
+            if (expression.empty()) {
+                JST_ERROR("[EEG] This recording has none of the electrodes in that montage preset.");
+                return Result::ERROR;
+            }
+            if (expression != next.channels && configChangeEnabled("channels")) {
+                requestConfigChange({{"channels", expression}});
+            }
+        } else if (next.channels != channels && next.montage != "custom" &&
+                   next.channels != EEG::presetMontage(next.montage, names) && configChangeEnabled("montage")) {
+            requestConfigChange({{"montage", std::string("custom")}});
+        }
         try {
-            selected = selectChannels(names, candidate()->channels);
+            buildRows(expression);
         } catch (const std::exception &e) {
             JST_ERROR("[EEG] {}", e.what());
             return Result::ERROR;
         }
+        montage = next.montage;
+        eogSpanUV = next.eogSpanUV;
+        emgSpanUV = next.emgSpanUV;
+        negativeUp = next.negativeUp;
         channels = candidate()->channels;
         spanUV = candidate()->spanUV;
         center = candidate()->center;
-        if (waterfall != candidate()->waterfall || allChannels != candidate()->allChannels) {
+        filter = candidate()->filter;
+        highpassHz = candidate()->highpassHz;
+        lowpassHz = candidate()->lowpassHz;
+        notch = candidate()->notch;
+        events = candidate()->events;
+        filterEvents();
+        ++settings;
+        if (display != candidate()->display || allChannels != candidate()->allChannels) {
             expanded = -1;
         }
         allChannels = candidate()->allChannels;
-        waterfall = candidate()->waterfall;
+        display = candidate()->display;
+        maxHz = candidate()->maxHz;
+        overview = candidate()->overview;
+        estimator = candidate()->estimator;
+        scale = candidate()->scale;
+        bandGuides = candidate()->bandGuides;
         redraw = true;
         return Result::SUCCESS;
     }
@@ -161,25 +610,75 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         if (!render() || texture) {
             return Result::SUCCESS;
         }
-        pixels.resize(width * height * 4);
+        auto &window = render();
+        pixels.assign(maxPixelWidth * maxPixelHeight * 4, 0);
         try {
-            context = std::make_unique<EEG::Canvas>(pixels.data(), width, height);
+            applySize();
         } catch (const std::exception& e) {
             JST_ERROR("[EEG] {}", e.what());
             return Result::ERROR;
         }
-        Render::Texture::Config config;
-        config.size = {width, height};
-        config.buffer = pixels.data();
-        JST_CHECK(render()->build(texture, config));
-        JST_CHECK(render()->bind(texture));
-        return surfaceCreateManifest({.id = "default", .size = {width, height}, .surface = texture});
+        {
+            Render::Texture::Config config;
+            config.size = {maxPixelWidth, maxPixelHeight};
+            config.buffer = pixels.data();
+            JST_CHECK(window->build(texture, config));
+            JST_CHECK(window->bind(texture));
+        }
+        {
+            Render::Components::Image::Config config;
+            config.texture = texture;
+            config.sourceAlpha = Render::Components::Image::SourceAlpha::PREMULTIPLIED;
+            JST_CHECK(window->build(imageComponent, config));
+            JST_CHECK(window->bind(imageComponent));
+        }
+        {
+            Render::Texture::Config config;
+            config.size = framebufferSize;
+            JST_CHECK(window->build(framebufferTexture, config));
+        }
+        {
+            Render::Surface::Config config;
+            config.framebuffer = framebufferTexture;
+            config.multisampled = false;
+            config.retained = true;
+            config.clearColor = {.055f, .085f, .105f, 1.f};
+            JST_CHECK(imageComponent->surface(config));
+            JST_CHECK(window->build(renderSurface, config));
+            JST_CHECK(window->bind(renderSurface));
+        }
+        return surfaceCreateManifest({.id = "default", .size = framebufferSize, .surface = framebufferTexture});
+    }
+    // Lays the view out for the current framebuffer size and display scale, keeping text at its
+    // usual size in points, and recreates the canvas over the matching region of `pixels`.
+    void applySize() {
+        const double fx = double(std::max<U64>(framebufferSize.x, 16)), fy = double(std::max<U64>(framebufferSize.y, 16));
+        double scale = surfaceScale > 0 && std::isfinite(surfaceScale) ? surfaceScale : 1.0;
+        scale = std::min({scale, fx / minWidth, fy / minHeight});
+        width = int(fx / scale);
+        height = int(fy / scale);
+        right = width - rightMargin;
+        bottom = height - bottomMargin;
+        const double fit = std::min({1.0, double(maxPixelWidth) / fx, double(maxPixelHeight) / fy});
+        pixelWidth = std::clamp(int(fx * fit), 1, int(maxPixelWidth));
+        pixelHeight = std::clamp(int(fy * fit), 1, int(maxPixelHeight));
+        pixelScale = scale * fit;
+        context.reset();
+        context = std::make_unique<EEG::Canvas>(pixels.data(), pixelWidth, pixelHeight, int(maxPixelWidth * 4), pixelScale);
+        overviewImageDone = SIZE_MAX;
+        redraw = true;
     }
     Result destroy() override {
-        if (render() && texture) {
-            JST_CHECK(render()->unbind(texture));
-            texture.reset();
+        overviewJob.reset(); // stops and joins the worker
+        if (render()) {
+            if (renderSurface) JST_CHECK(render()->unbind(renderSurface));
+            if (imageComponent) JST_CHECK(render()->unbind(imageComponent));
+            if (texture) JST_CHECK(render()->unbind(texture));
         }
+        renderSurface.reset();
+        imageComponent.reset();
+        framebufferTexture.reset();
+        texture.reset();
         return Result::SUCCESS;
     }
     Result computeSubmit() override {
@@ -190,18 +689,50 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         if (!texture) {
             return Result::SUCCESS;
         }
-        surfaceConsumeSurfaceEvents();
-        for (const auto &event : surfaceConsumeInputEvents()) {
-            if (auto click = SurfaceMouseEvent(event); waterfall && click &&
-                                                       click->type == MouseEventType::Click &&
-                                                       click->button == MouseButton::Left) {
-                clickWaterfall(click->position.x * width, click->position.y * height);
+        bool resized = false;
+        for (const auto &event : surfaceConsumeSurfaceEvents()) {
+            if (event.type != SurfaceEventType::Resize || event.size.x == 0 || event.size.y == 0) {
+                continue;
             }
-            if (auto mouse = SurfaceMouseEvent(event); mouse && !waterfall) {
+            if (event.size != framebufferSize || std::abs(event.scale - surfaceScale) > 1e-6f) {
+                framebufferSize = event.size;
+                surfaceScale = event.scale;
+                resized = true;
+            }
+        }
+        if (resized) {
+            renderSurface->size(framebufferSize);
+            JST_CHECK(surfaceUpdateManifestSize("default", framebufferSize));
+            try {
+                applySize();
+            } catch (const std::exception &e) {
+                JST_ERROR("[EEG] {}", e.what());
+                return Result::ERROR;
+            }
+        }
+        for (const auto &event : surfaceConsumeInputEvents()) {
+            if (auto key = std::get_if<KeyEvent>(&event); key && key->type == KeyEventType::Press) {
+                handleKey(key->key);
+            }
+            if (auto click = SurfaceMouseEvent(event); click && click->type == MouseEventType::Click &&
+                                                       click->button == MouseButton::Left) {
+                const double x = click->position.x * width, y = click->position.y * height;
+                if (display == "waterfall") {
+                    clickWaterfall(x, y);
+                } else if (showOverview() && x >= left && x < right && y >= stripTop && y < stripBottom) {
+                    // Centre the window on the clicked time (paging then snaps to its epoch).
+                    const double t = (x - left) / (right - left) * double(frames) / rate;
+                    requestSeek(t - double(input.shape()[1]) / rate / 2);
+                }
+            }
+            if (auto mouse = SurfaceMouseEvent(event); mouse && display != "waterfall") {
                 mouseX = mouse->type == MouseEventType::Leave ? -1 : mouse->position.x * width;
                 mouseY = mouse->position.y * height;
                 redraw = true;
             }
+        }
+        if (showOverview() && overviewJob && overviewJob->done() != overviewImageDone) {
+            redraw = true; // new overview columns arrived
         }
         if (!redraw) {
             return Result::SUCCESS;
@@ -214,7 +745,131 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
         redraw = false;
         context->flush();
-        return texture->fill();
+        JST_CHECK(texture->fillRow(0, U64(pixelHeight)));
+        // Map the drawn region of the texture exactly onto the surface.
+        const F32 fx = F32(framebufferSize.x), fy = F32(framebufferSize.y);
+        JST_CHECK(imageComponent->update({fx, fy}, {0, 0},
+                                         {0, 0, F32(maxPixelWidth) * fx / F32(pixelWidth),
+                                          F32(maxPixelHeight) * fy / F32(pixelHeight)},
+                                         0, 1));
+        JST_CHECK(imageComponent->present());
+        renderSurface->invalidate();
+        return Result::SUCCESS;
+    }
+
+    // Band edges as faint lines across [y0, y1]; Greek labels centred on each band at labelY.
+    void drawBandGuides(double x0, double x1, double y0, double y1, double topHz, double alpha, double labelY) {
+        auto ctx = context.get();
+        auto x = [&](double hz) { return x0 + (x1 - x0) * hz / topHz; };
+        ctx->fillColor(1, 1, 1, alpha);
+        for (double edge : EEG::bandEdges()) {
+            if (edge < topHz) {
+                ctx->fillRect(std::round(x(edge)), y0, 1, y1 - y0);
+            }
+        }
+        if (labelY < 0) {
+            return;
+        }
+        ctx->fillColor(.85, .90, .92, .95);
+        for (const auto &band : EEG::bands()) {
+            if (band.lo >= topHz) {
+                continue;
+            }
+            const double centre = band.symbol == std::string("σ") ? 13.5 : (band.lo + std::min(band.hi, topHz)) / 2;
+            const double w = context->textWidth(band.symbol, true);
+            ctx->text(x(centre) - w / 2, labelY, band.symbol, true);
+        }
+    }
+
+    // Averaged (Welch) power spectra of each displayed row over the window, raw (unfiltered).
+    void drawPsd(U64 first, U64 valid, U64 stride) {
+        auto ctx = context.get();
+        prepareRows(first, valid, stride);
+        const double topHz = std::min(maxHz, rate / 2);
+        const int px0 = left, px1 = right - 150, py0 = top, py1 = bottom;
+        const size_t n = valid >= 8 ? std::min(std::bit_ceil(size_t(std::max(8.0, 2 * rate))), std::bit_floor(size_t(valid))) : 0;
+        std::vector<std::vector<double>> db(rows.size());
+        double lo = INFINITY, hi = -INFINITY;
+        const double binHz = n ? rate / n : 1;
+        for (size_t r = 0; r < rows.size() && n; ++r) {
+            auto psd = EEG::welch(raw[r].data(), valid, n, rate);
+            for (size_t k = 0; k < psd.size() && k * binHz <= topHz; ++k) {
+                db[r].push_back(10 * std::log10(std::max(psd[k], 1e-12)));
+                if (k * binHz >= 0.5) {
+                    lo = std::min(lo, db[r].back());
+                    hi = std::max(hi, db[r].back());
+                }
+            }
+        }
+        ctx->fillColor(.85, .90, .92, 1);
+        if (!n || !std::isfinite(lo)) {
+            label(ctx, left, top + 20, "Too few samples for a spectrum");
+            return;
+        }
+        label(ctx, 430, 25,
+              jst::fmt::format("PSD · Welch, {:.2f} s Hann segments, 50% overlap · raw", n / rate));
+        lo = std::floor(lo / 10) * 10;
+        hi = std::max(lo + 20, std::ceil(hi / 10) * 10);
+        auto fx = [&](double hz) { return px0 + (px1 - px0) * hz / topHz; };
+        auto fy = [&](double level) { return py1 - (py1 - py0) * (level - lo) / (hi - lo); };
+        if (bandGuides) {
+            for (size_t b = 0; b < EEG::bands().size(); b += 2) {
+                const auto &band = EEG::bands()[b];
+                if (band.lo < topHz) {
+                    ctx->fillColor(1, 1, 1, .035);
+                    ctx->fillRect(fx(band.lo), py0, fx(std::min(band.hi, topHz)) - fx(band.lo), py1 - py0);
+                }
+            }
+            drawBandGuides(px0, px1, py0, py1, topHz, .22, py0 - 8);
+        }
+        ctx->strokeColor(.18, .25, .28, 1);
+        for (double level = lo; level <= hi + 1e-9; level += 10) {
+            line(ctx, px0, fy(level), px1, fy(level));
+        }
+        const double step = topHz <= 30 ? 5 : topHz <= 60 ? 10 : 20;
+        for (double hz = 0; hz <= topHz + 1e-9; hz += step) {
+            line(ctx, fx(hz), py0, fx(hz), py1);
+        }
+        ctx->stroke();
+        ctx->fillColor(.85, .90, .92, 1);
+        for (double level = lo; level <= hi + 1e-9; level += 10) {
+            label(ctx, 12, fy(level) + 6, jst::fmt::format("{:g}", level));
+        }
+        for (double hz = 0; hz <= topHz + 1e-9; hz += step) {
+            label(ctx, fx(hz) - 8, py1 + 28, jst::fmt::format("{:g}", hz));
+        }
+        label(ctx, px0, py1 + 52, "Frequency (Hz)");
+        label(ctx, 12, top - 22 + 0, "dB re 1 µV²/Hz");
+        ctx->save();
+        ctx->clip(px0, py0, px1 - px0, py1 - py0);
+        for (size_t r = 0; r < rows.size(); ++r) {
+            const auto &c = EEG::seriesPalette()[r % EEG::seriesPalette().size()];
+            ctx->strokeColor(c.r, c.g, c.b, .95);
+            for (size_t k = 0; k < db[r].size(); ++k) {
+                k ? ctx->lineTo(fx(k * binHz), fy(db[r][k])) : ctx->moveTo(fx(0), fy(db[r][0]));
+            }
+            ctx->stroke();
+        }
+        ctx->restore();
+        for (size_t r = 0; r < rows.size(); ++r) {
+            const auto &c = EEG::seriesPalette()[r % EEG::seriesPalette().size()];
+            ctx->fillColor(c.r, c.g, c.b, 1);
+            ctx->fillRect(px1 + 18, py0 + 6 + 22 * r, 14, 3);
+            label(ctx, px1 + 38, py0 + 14 + 22 * r, rows[r].label);
+        }
+        if (mouseX >= px0 && mouseX < px1 && mouseY >= py0 && mouseY < py1) {
+            const size_t k = std::min<size_t>(std::lround((mouseX - px0) / (px1 - px0) * topHz / binHz),
+                                              db.front().size() - 1);
+            size_t best = 0;
+            for (size_t r = 1; r < rows.size(); ++r) {
+                if (std::abs(fy(db[r][k]) - mouseY) < std::abs(fy(db[best][k]) - mouseY)) best = r;
+            }
+            ctx->strokeColor(.78, .82, .85, .7);
+            line(ctx, fx(k * binHz), py0, fx(k * binHz), py1);
+            ctx->stroke();
+            ctx->fillColor(.85, .90, .92, 1);
+            label(ctx, 960, 25, jst::fmt::format("{}  {:.2f} Hz  {:.1f} dB", rows[best].label, k * binHz, db[best][k]));
+        }
     }
 
     void drawWaterfall(U64 first, U64 valid, U64 stride) {
@@ -224,95 +879,117 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         label(ctx, 510, 25,
               grid ? "All channels · click to expand"
                    : names[channel] + (allChannels ? " · click to return" : " · spectral power"));
-        // Fixed color limits keep power comparable while seeking and changing channels.
-        auto color = [&](double level) {
-            double t = std::clamp((level + 20.0) / 60.0, 0.0, 1.0);
-            ctx->fillColor(std::clamp(2 * t - 0.8, 0., 1.), std::min(1., 1.4 * t),
-                                     0.15 + 0.65 * std::sin(std::numbers::pi * t), 1);
-        };
+        // Fixed colour limits keep power comparable while seeking and changing channels.
+        const bool relative = scale == "relative";
+        const double lo = relative ? -10 : -20, hi = relative ? 10 : 40;
         for (int i = 0; i < 100; ++i) {
-            color(-20 + 60 * i / 99.);
+            const auto c = waterfallColor(i / 99., relative);
+            ctx->fillColor(c.r, c.g, c.b, 1);
             ctx->fillRect(776 + i, 12, 1, 12);
         }
         ctx->fillColor(.85, .90, .92, 1);
-        label(ctx, 884, 25, "−20 to +40 dB re 1 µV²/Hz");
+        label(ctx, 884, 25, relative ? "−10 to +10 dB re median spectrum" : "−20 to +40 dB re 1 µV²/Hz");
         if (valid < 8) {
             label(ctx, left, top, "Too few samples for a spectrum");
             return;
         }
         size_t target = std::bit_ceil(size_t(std::clamp(rate, 8., 8192.)));
         size_t n = std::min(target, std::bit_floor(size_t(valid)));
-        EEG::FFT fft(n);
-        std::vector<float> taper(n), real(n), imag(n);
-        double energy = 0;
-        for (size_t i = 0; i < n; ++i) {
-            taper[i] = 0.5 - 0.5 * std::cos(2 * std::numbers::pi * i / n);
-            energy += taper[i] * taper[i];
+        const auto method = EEG::RowEstimator::parse(estimator);
+        if (!rowEstimator || cachedN != n || cachedMethod != method) {
+            rowEstimator = std::make_unique<EEG::RowEstimator>(method, n);
         }
-        const double maxHz = std::min(50., rate / 2), binHz = rate / n;
-        const size_t bins = 1 + std::min(n / 2, size_t(std::floor(maxHz / binHz + .5)));
+        const double topHz = std::min(maxHz, rate / 2), binHz = rowEstimator->binHz(rate);
+        const size_t bins = std::min(rowEstimator->bins(), 1 + size_t(std::floor(topHz / binHz + .5)));
         const size_t count = names.size();
         // Anchor FFTs to recording frames, so overlapping playback windows share exact rows.
-        const size_t maxRows = std::clamp<size_t>((16u << 20) / (bins * count), 1, bottom - top);
-        const U64 hop = std::max<U64>(n / 8, (stride - n) / maxRows + 1);
-        const U64 end = first + valid - n;
+        const size_t maxRows = std::clamp<size_t>((4u << 20) / (bins * count), 1, bottom - top);
+        const U64 hop = std::max<U64>(n / 8, stride / maxRows + 1);
+        // Rows are centred on their segments. Read half a segment of recording beyond each edge
+        // so the first and last moments of the window get their own spectra rather than a
+        // stretched copy of the nearest row; only the recording's own ends are clamped.
+        U64 before = 0, after = 0;
+        if (reader) {
+            before = std::min<U64>(n / 2, first);
+            after = std::min<U64>(n / 2, frames - std::min(frames, first + valid));
+            try {
+                if (before) {
+                    contextBefore.resize(before * count);
+                    reader->read(first - before, before, contextBefore.data());
+                }
+                if (after) {
+                    contextAfter.resize(after * count);
+                    reader->read(first + valid, after, contextAfter.data());
+                }
+            } catch (const std::exception &e) {
+                JST_WARN("[EEG] Waterfall without context: {}", e.what());
+                reader.reset();
+                before = after = 0;
+            }
+        }
+        const U64 base = first - before, span = before + valid + after;
+        const U64 end = base + span - std::min<U64>(n, span);
         std::vector<U64> starts;
-        for (U64 t = first + (hop - first % hop) % hop; t <= end; t += hop) {
+        for (U64 t = base + (hop - base % hop) % hop; t <= end; t += hop) {
             starts.push_back(t);
         }
         if (starts.empty()) {
-            starts.push_back(first);
+            starts.push_back(base);
         }
-        if (cachedN != n) {
+        std::vector<float> segment(n);
+        // Rows are laid out by estimator, FFT size and bin count; any change invalidates them.
+        if (cachedN != n || cachedBins != bins || cachedMethod != method) {
             spectra.clear();
         }
         cachedN = n;
+        cachedBins = bins;
+        cachedMethod = method;
         std::erase_if(spectra, [&](const auto &entry) {
             return !std::binary_search(starts.begin(), starts.end(), entry.first);
         });
-        std::vector<const uint8_t *> colors;
+        std::vector<const float *> levels;
         for (U64 t : starts) {
             auto [row, fresh] = spectra.try_emplace(t);
             if (fresh) {
-                row->second.resize(count * bins, 255); // 255 marks a missing spectrum.
+                row->second.assign(count * bins, NAN); // NaN marks a missing spectrum.
                 for (size_t c = 0; c < count; ++c) {
-                    const float *samples = input.data<F32>() + c * stride + (t - first);
-                    double mean = std::accumulate(samples, samples + n, 0.) / n;
-                    if (!std::isfinite(mean)) {
-                        continue;
+                    const float *data = input.data<F32>() + c * stride;
+                    if (t < first || t + n > first + valid) { // segment extends into the context
+                        for (size_t j = 0; j < n; ++j) {
+                            const U64 f = t + j;
+                            segment[j] = f < first ? contextBefore[c * before + (f - base)]
+                                       : f < first + valid ? data[f - first]
+                                                           : contextAfter[c * after + (f - first - valid)];
+                        }
+                        data = segment.data();
+                    } else {
+                        data += t - first;
                     }
-                    for (size_t j = 0; j < n; ++j) {
-                        real[j] = (samples[j] - mean) * taper[j];
-                    }
-                    std::fill(imag.begin(), imag.end(), 0);
-                    fft.forward(real.data(), imag.data());
-                    for (size_t k = 0; k < bins; ++k) {
-                        double power = (k == 0 || k == n / 2 ? 1. : 2.) *
-                                       (double(real[k]) * real[k] + double(imag[k]) * imag[k]) /
-                                       (rate * energy);
-                        double db = 10 * std::log10(std::max(1e-20, power));
-                        row->second[c * bins + k] =
-                            std::lround(254 * std::clamp((db + 20) / 60., 0., 1.));
+                    auto psd = (*rowEstimator)(data, rate);
+                    for (size_t k = 0; k < bins && k < psd.size(); ++k) {
+                        row->second[c * bins + k] = float(10 * std::log10(std::max(1e-20, psd[k])));
                     }
                 }
             }
-            colors.push_back(row->second.data());
+            levels.push_back(row->second.data());
         }
-        static const auto palette = [] {
-            std::array<std::array<uint8_t, 4>, 256> table{};
-            for (int i = 0; i < 255; ++i) {
-                double t = i / 254.;
-                table[i] = {uint8_t(255 * std::clamp(2 * t - .8, 0., 1.)),
-                            uint8_t(255 * std::min(1., 1.4 * t)),
-                            uint8_t(255 * (.15 + .65 * std::sin(std::numbers::pi * t))), 255};
+        static const auto palettes = [] {
+            std::array<std::array<std::array<uint8_t, 4>, 256>, 2> tables{};
+            for (int p = 0; p < 2; ++p) {
+                for (int i = 0; i < 255; ++i) {
+                    const auto c = waterfallColor(i / 254., p == 1);
+                    tables[p][i] = {uint8_t(255 * c.r), uint8_t(255 * c.g), uint8_t(255 * c.b), 255};
+                }
+                tables[p][255] = {14, 22, 27, 255};
             }
-            table[255] = {14, 22, 27, 255};
-            return table;
+            return tables;
         }();
-        ctx->flush();
+        const auto &palette = palettes[relative];
+        std::vector<std::array<int, 4>> tiles;
+        std::vector<float> reference(bins, 0.f), column;
         for (size_t tile = 0; tile < (grid ? count : 1); ++tile) {
-            int col = grid ? tile % columns() : 0, row = grid ? tile / columns() : 0;
-            int nx = grid ? columns() : 1, ny = grid ? rows() : 1;
+            int col = grid ? tile % gridColumns() : 0, row = grid ? tile / gridColumns() : 0;
+            int nx = grid ? gridColumns() : 1, ny = grid ? gridRows() : 1;
             int x0 = left + (right - left) * col / nx,
                 x1 = left + (right - left) * (col + 1) / nx - (grid ? 4 : 0);
             int y0 = top + (bottom - top) * row / ny,
@@ -325,44 +1002,248 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             if (x1 <= x0 || y1 <= y0) {
                 continue;
             }
-            std::vector<size_t> xbins(x1 - x0);
-            for (int x = x0; x < x1; ++x) {
-                xbins[x - x0] =
-                    std::min(bins - 1, size_t(std::round((x - x0 + .5) / (x1 - x0) * maxHz / binHz)));
+            tiles.push_back({x0, x1, y0, y1});
+            // Relative mode: each bin against this channel's median level across the window,
+            // which removes the 1/f slope so spindles, alpha and slow waves stand out.
+            for (size_t k = 0; k < bins && relative; ++k) {
+                column.clear();
+                for (const float *levelsRow : levels) {
+                    if (std::isfinite(levelsRow[c * bins + k])) column.push_back(levelsRow[c * bins + k]);
+                }
+                if (column.empty()) {
+                    reference[k] = 0;
+                    continue;
+                }
+                std::nth_element(column.begin(), column.begin() + column.size() / 2, column.end());
+                reference[k] = column[column.size() / 2];
             }
-            for (int y = y0; y < y1; ++y) {
-                double offset = (y1 - y - .5) * stride / (y1 - y0);
+            // Render the tile at device resolution and draw it as an image.
+            const int pw = std::max(1, int(std::lround((x1 - x0) * pixelScale)));
+            const int ph = std::max(1, int(std::lround((y1 - y0) * pixelScale)));
+            std::vector<size_t> xbins(pw);
+            for (int x = 0; x < pw; ++x) {
+                xbins[x] = std::min(bins - 1, size_t(std::round((x + .5) / pw * topHz / binHz)));
+            }
+            tilePixels.assign(size_t(pw) * ph * 4, 0); // transparent where no data (past the end)
+            for (int y = 0; y < ph; ++y) {
+                double offset = (ph - y - .5) * stride / ph;
                 if (offset >= valid) {
                     continue;
                 }
                 auto idx = std::clamp<long>(
-                    std::lround((offset - double(starts.front() - first) - n / 2.) / hop), 0,
+                    std::lround((offset - (double(starts.front()) - double(first)) - n / 2.) / hop), 0,
                     starts.size() - 1);
-                auto *dest = pixels.data() + 4 * (y * width + x0);
-                auto *src = colors[idx] + c * bins;
+                auto *dest = tilePixels.data() + 4 * size_t(y) * pw;
+                const float *src = levels[idx] + c * bins;
                 for (auto k : xbins) {
-                    std::memcpy(dest, palette[src[k]].data(), 4);
+                    const float v = src[k];
+                    const size_t index = std::isfinite(v)
+                        ? size_t(std::lround(254 * std::clamp((v - reference[k] - lo) / (hi - lo), 0., 1.)))
+                        : 255;
+                    std::memcpy(dest, palette[index].data(), 4);
                     dest += 4;
                 }
             }
+            ctx->image(tilePixels.data(), pw, ph, x0, y0, x1 - x0, y1 - y0);
         }
+        for (const auto &t : tiles) {
+            if (bandGuides) {
+                drawBandGuides(t[0], t[1], t[2], t[3], topHz, grid ? .28 : .45,
+                               !grid || t[2] < top + 30 ? (grid ? top - 6 : top - 8) : -1);
+            }
+            drawWaterfallEvents(first, valid, stride, t[0], t[1], t[2], t[3], !grid);
+        }
+        ctx->fillColor(.85, .90, .92, 1);
         if (grid) {
             label(
                 ctx, left, bottom + 30,
-                jst::fmt::format("Each tile: 0–{:g} Hz left to right   ·   {:.3f}–{:.3f} s bottom to top",
-                                 maxHz, first / rate, (first + stride) / rate));
+                jst::fmt::format("Each tile: 0–{:g} Hz left to right   ·   {:.3f}–{:.3f} s bottom to top   ·   {}",
+                                 topHz, first / rate, (first + stride) / rate, estimatorLabel(n)));
             return;
         }
         auto timeY = [&](double sample) { return bottom - (bottom - top) * sample / stride; };
         ctx->fillColor(.85, .90, .92, 1);
         for (int i = 0; i <= 5; ++i) {
             label(ctx, left + (right - left) * i / 5. - 10, bottom + 28,
-                  jst::fmt::format("{:g}", maxHz * i / 5));
+                  jst::fmt::format("{:g}", topHz * i / 5));
             label(ctx, 5, timeY(stride * i / 5.) + 5,
                   jst::fmt::format("{:.2f}", (first + stride * i / 5.) / rate));
         }
         label(ctx, 5, top - 22, "Time (s)");
         label(ctx, left, bottom + 52, "Frequency (Hz)");
+        label(ctx, width / 2, bottom + 52, estimatorLabel(n));
+    }
+
+    bool showOverview() const { return overview && display == "traces" && !sourcePath.empty(); }
+    // (Re)starts the background spectrogram when the rows it averages change.
+    void ensureOverview() {
+        if (!showOverview()) {
+            return;
+        }
+        std::vector<Row> chosen;
+        for (const auto &row : rows) {
+            if (row.kind == EEG::Kind::EEG && chosen.size() < 6) chosen.push_back(row);
+        }
+        if (chosen.empty()) {
+            chosen.assign(rows.begin(), rows.begin() + std::min<size_t>(6, rows.size()));
+        }
+        std::string key;
+        for (const auto &row : chosen) {
+            key += row.label + (row.minusAverage ? "~avg" : "") + ";";
+            for (auto [c, w] : row.terms) key += jst::fmt::format("{}:{};", c, w);
+        }
+        if (key != overviewKey || !overviewJob) {
+            overviewJob.reset();
+            overviewJob = std::make_unique<EEG::Overview>(sourcePath, chosen, averaged);
+            overviewKey = key;
+            overviewImageDone = SIZE_MAX;
+        }
+    }
+    // Renders the overview cells to a cached RGBA strip: absolute dB on a 2nd–98th percentile
+    // range, or relative to each frequency's median over the recording (±10 dB).
+    void buildOverviewImage() {
+        const auto &job = *overviewJob;
+        const size_t done = job.done();
+        const bool relative = scale == "relative";
+        const int w = std::max(1, int(std::lround((right - left) * pixelScale)));
+        const int h = std::max(1, int(std::lround((stripBottom - stripTop) * pixelScale)));
+        if (overviewImageJob == &job && overviewImageDone == done && overviewImageScale == scale &&
+            overviewImageWidth == w && overviewImageHeight == h) {
+            return;
+        }
+        overviewImage.assign(size_t(w) * h * 4, 0);
+        const auto cells = job.snapshot();
+        const size_t bins = job.bins(), columns = job.columns();
+        std::vector<float> reference(bins, 0.f), finite;
+        double lo = -10, hi = 10;
+        if (relative) {
+            for (size_t k = 0; k < bins; ++k) {
+                finite.clear();
+                for (size_t c = 0; c < done; ++c) {
+                    if (std::isfinite(cells[c * bins + k])) finite.push_back(cells[c * bins + k]);
+                }
+                if (!finite.empty()) {
+                    std::nth_element(finite.begin(), finite.begin() + finite.size() / 2, finite.end());
+                    reference[k] = finite[finite.size() / 2];
+                }
+            }
+        } else {
+            for (size_t i = 0; i < done * bins; ++i) {
+                if (std::isfinite(cells[i])) finite.push_back(cells[i]);
+            }
+            if (!finite.empty()) {
+                std::nth_element(finite.begin(), finite.begin() + finite.size() / 50, finite.end());
+                lo = finite[finite.size() / 50];
+                std::nth_element(finite.begin(), finite.begin() + finite.size() * 49 / 50, finite.end());
+                hi = std::max(lo + 1, double(finite[finite.size() * 49 / 50]));
+            }
+        }
+        const double topHz = std::min(EEG::Overview::topHz, rate / 2);
+        for (int x = 0; x < w; ++x) {
+            const double centre = (x + .5) / w * double(frames);
+            const double column = std::round((centre - job.length() / 2.0) / double(job.hop()));
+            const size_t c = size_t(std::clamp(column, 0.0, double(columns ? columns - 1 : 0)));
+            for (int y = 0; y < h; ++y) {
+                const size_t k = std::min(bins - 1, size_t(std::lround((h - y - .5) / h * topHz / job.binHz())));
+                uint8_t *dest = overviewImage.data() + 4 * (size_t(y) * w + x);
+                const float v = c < done ? cells[c * bins + k] : NAN;
+                if (!std::isfinite(v)) {
+                    dest[0] = 20, dest[1] = 30, dest[2] = 36, dest[3] = 255;
+                    continue;
+                }
+                const auto col = waterfallColor(std::clamp((v - reference[k] - lo) / (hi - lo), 0., 1.), relative);
+                dest[0] = uint8_t(255 * col.r), dest[1] = uint8_t(255 * col.g), dest[2] = uint8_t(255 * col.b), dest[3] = 255;
+            }
+        }
+        overviewImageJob = &job;
+        overviewImageDone = done;
+        overviewImageScale = scale;
+        overviewImageWidth = w;
+        overviewImageHeight = h;
+    }
+    void drawOverview(U64 first, U64 stride) {
+        auto ctx = context.get();
+        ensureOverview();
+        ctx->fillColor(.62, .68, .72, 1);
+        ctx->text(8, stripTop + 18, "Overview", true);
+        ctx->text(8, stripTop + 34, jst::fmt::format("0–{:g} Hz", std::min(EEG::Overview::topHz, rate / 2)), true);
+        if (!overviewJob || !overviewJob->ready()) {
+            ctx->fillColor(.08, .12, .14, 1);
+            ctx->fillRect(left, stripTop, right - left, stripBottom - stripTop);
+            ctx->fillColor(.62, .68, .72, 1);
+            ctx->text(left + 8, stripTop + 34, "Computing whole-recording spectrogram…", true);
+            return;
+        }
+        buildOverviewImage();
+        const int w = right - left;
+        ctx->image(overviewImage.data(), overviewImageWidth, overviewImageHeight, left, stripTop, w,
+                   stripBottom - stripTop);
+        // Event ticks along the bottom edge, then the current window as a box.
+        for (size_t i = 0; i < positions.size(); ++i) {
+            if (!eventApplies(i) || eventTypes[i] == "New Segment") continue;
+            const auto &c = eventColors[i];
+            ctx->fillColor(c.r, c.g, c.b, 1);
+            ctx->fillRect(left + double(positions[i]) / frames * w, stripBottom - 5, 2, 5);
+        }
+        const double bx = left + double(first) / frames * w, bw = std::max(3.0, double(stride) / frames * w);
+        ctx->fillColor(1, 1, 1, .9);
+        ctx->fillRect(bx, stripTop - 2, bw, 2);
+        ctx->fillRect(bx, stripBottom, bw, 2);
+        ctx->fillRect(bx, stripTop - 2, 1.5, stripBottom - stripTop + 4);
+        ctx->fillRect(bx + bw - 1.5, stripTop - 2, 1.5, stripBottom - stripTop + 4);
+        std::string status;
+        if (auto error = overviewJob->error(); !error.empty()) {
+            status = "Overview unavailable: " + error;
+        } else if (!overviewJob->finished() && overviewJob->columns()) {
+            status = jst::fmt::format("Computing overview… {}%", 100 * overviewJob->done() / overviewJob->columns());
+        }
+        if (!status.empty()) {
+            const double tw = ctx->textWidth(status, true);
+            ctx->fillColor(.055, .085, .105, .85);
+            ctx->fillRect(right - tw - 14, stripTop + 2, tw + 10, 16);
+            ctx->fillColor(.85, .90, .92, 1);
+            ctx->text(right - tw - 9, stripTop + 14, status, true);
+        }
+        if (mouseX >= left && mouseX < right && mouseY >= stripTop && mouseY < stripBottom) {
+            const double t = (mouseX - left) / w * double(frames) / rate;
+            ctx->fillColor(.85, .90, .92, 1);
+            label(ctx, 430, 25, jst::fmt::format("Overview  {:.1f} s {}  ·  click to go there", t, clockAt(t * rate)));
+        }
+    }
+
+    // One vertical bar per row kind in the bottom-right corner, sized to a round voltage.
+    void drawScaleBars(double rowHeight) {
+        auto ctx = context.get();
+        std::vector<EEG::Kind> kinds;
+        for (const auto &row : rows) {
+            if (std::find(kinds.begin(), kinds.end(), row.kind) == kinds.end()) kinds.push_back(row.kind);
+        }
+        double x = right - 14;
+        for (auto it = kinds.rbegin(); it != kinds.rend(); ++it) {
+            Row probe;
+            probe.kind = *it;
+            const double span = rowSpan(probe), limit = 0.8 * span;
+            double value = 1;
+            for (double decade = 1e-3; decade <= 1e6; decade *= 10) {
+                for (double m : {1.0, 2.0, 2.5, 5.0, 7.5}) {
+                    if (m * decade <= limit) value = m * decade;
+                }
+            }
+            const double h = value / span * rowHeight;
+            const auto c = kindColor(*it);
+            std::string kind = EEG::kindName(*it);
+            std::transform(kind.begin(), kind.end(), kind.begin(), [](unsigned char ch) { return char(std::toupper(ch)); });
+            const std::string text = jst::fmt::format("{:g} µV", value) + (kinds.size() > 1 ? " " + kind : "");
+            const double w = ctx->textWidth(text, true);
+            ctx->fillColor(0.055, 0.085, 0.105, .92);
+            ctx->fillRect(x - w - 12, bottom - h - 10, w + 18, h + 6);
+            ctx->fillColor(c.r, c.g, c.b, 1);
+            ctx->fillRect(x, bottom - h - 6, 2, h);
+            ctx->fillRect(x - 3, bottom - h - 6, 8, 1);
+            ctx->fillRect(x - 3, bottom - 7, 8, 1);
+            ctx->text(x - w - 6, bottom - 6 - h / 2 + 5, text, true);
+            x -= w + 26;
+        }
     }
 
     void draw() {
@@ -370,7 +1251,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         const auto stride = input.shape()[1];
         const U64 first = attribute<U64>(input, "eegFirstFrame");
         const U64 valid = std::min(stride, attribute<U64>(input, "eegValidFrames"));
-        const double rowHeight = double(bottom - top) / selected.size();
+        top = showOverview() ? plotTop + overviewShift : plotTop;
+        const double rowHeight = double(bottom - top) / rows.size();
         const double duration = stride / rate;
         ctx->fillColor(0.055, 0.085, 0.105, 1);
         ctx->fillRect(0, 0, width, height);
@@ -379,25 +1261,63 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         label(ctx, 12, 25,
               jst::fmt::format("{:.3f} – {:.3f} s    /    {:.3f} s", first / rate, (first + valid) / rate,
                                frames / rate));
-        if (waterfall) {
+        if (display == "waterfall") {
             drawWaterfall(first, valid, stride);
             return;
         }
-        label(ctx, 530, 25,
-              jst::fmt::format("{:g} µV per row    ·    {}", spanUV,
-                               center ? "median centered" : "absolute voltage"));
-        ctx->strokeColor(.18, .25, .28, 1);
-        for (int i = 0; i <= 5; ++i) {
-            double x = left + (right - left) * i / 5.0;
+        if (display == "psd") {
+            drawPsd(first, valid, stride);
+            return;
+        }
+        const bool hovering = mouseX >= left && mouseX < right && mouseY >= top && mouseY < bottom &&
+                              size_t((mouseX - left) * stride / (right - left)) < valid;
+        const bool overStrip = showOverview() && mouseX >= left && mouseX < right && mouseY >= stripTop && mouseY < stripBottom;
+        if (showOverview()) {
+            drawOverview(first, stride);
+        }
+        if (!hovering && !overStrip) {
+            label(ctx, 430, 25,
+                  jst::fmt::format("{}  ·  {}{}{}", spanLabel(), filterLabel(), center ? "  ·  centered" : "",
+                                   negativeUp ? "  ·  negative up" : ""));
+        }
+        // Time grid on whole recording seconds: faint 1 s lines for short windows (one per second
+        // of a 30 s epoch), labelled majors at round steps.
+        const double t0 = first / rate, step = majorStep(duration);
+        auto timeX = [&](double t) { return left + (t - t0) / duration * (right - left); };
+        if (duration <= 60 && step >= 2) {
+            ctx->strokeColor(.13, .19, .22, 1);
+            for (double t = std::ceil(t0 - 1e-9); t <= t0 + duration + 1e-9; t += 1) {
+                line(ctx, timeX(t), top, timeX(t), bottom);
+            }
+            ctx->stroke();
+        }
+        ctx->strokeColor(.20, .28, .31, 1);
+        const int decimals = step >= 1 ? 0 : 1;
+        for (double t = std::ceil(t0 / step - 1e-9) * step; t <= t0 + duration + 1e-9; t += step) {
+            const double x = timeX(t);
             line(ctx, x, top, x, bottom);
-            label(ctx, std::min(x - 12.0, right - 46.0), bottom + 28,
-                  jst::fmt::format("{:.3f}", first / rate + duration * i / 5));
+            const auto text = jst::fmt::format("{:.{}f}", std::abs(t) < 1e-9 ? 0.0 : t, decimals);
+            const double w = ctx->textWidth(text);
+            label(ctx, std::clamp(x - w / 2, 4.0, double(width) - w - 4), bottom + 28, text);
         }
         ctx->stroke();
         label(ctx, left, bottom + 52, "Recording time (s)");
-        for (size_t i = 0; i < selected.size(); ++i) {
-            size_t c = selected[i];
-            const auto *data = input.data<F32>() + c * stride;
+        {
+            std::string info;
+            if (optionalAttribute<bool>(input, "eegPaging").value_or(false) && first % stride == 0) {
+                info = jst::fmt::format("Epoch {} of {}", first / stride + 1, (frames + stride - 1) / stride);
+            }
+            if (clockStart) {
+                info += (info.empty() ? "" : "   ·   ") + clockAt(double(first)) + " – " + clockAt(double(first + stride));
+            }
+            ctx->fillColor(.62, .68, .72, 1);
+            label(ctx, left + 220, bottom + 52, info);
+            ink();
+        }
+        prepareRows(first, valid, stride);
+        drawEventSpans(first, valid, stride);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto *data = shown[i].data();
             double baseline = top + (i + .5) * rowHeight, offset = 0;
             if (center && valid) {
                 std::vector<float> samples;
@@ -416,17 +1336,26 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                     }
                 }
             }
-            ink();
-            label(ctx, 12, baseline + 5, names[c]);
+            const auto colour = kindColor(rows[i].kind);
+            const double span = rowSpan(rows[i]), polarity = negativeUp ? -1 : 1;
+            if (rows[i].kind == EEG::Kind::EEG) {
+                ink();
+            } else {
+                ctx->fillColor(colour.r, colour.g, colour.b, 1);
+            }
+            // Long derivation labels use the small font to stay inside the margin.
+            const bool smallLabel = ctx->textWidth(rows[i].label) > left - 12;
+            ctx->text(8, baseline + 5, rows[i].label, smallLabel);
             ctx->strokeColor(.18, .25, .28, 1);
             line(ctx, left, baseline, right, baseline);
             ctx->stroke();
             ctx->save();
             ctx->clip(left, baseline - rowHeight / 2, right - left, rowHeight);
-            ctx->strokeColor(.43, .86, .81, 1);
-            auto y = [&](float v) {
-                return baseline - std::clamp((double(v) - offset) / spanUV, -2., 2.) * rowHeight;
-            };
+            ctx->strokeColor(colour.r, colour.g, colour.b, 1);
+            // Position in row heights, positive up; |level| > 0.5 leaves the row (clipped).
+            auto level = [&](float v) { return polarity * (double(v) - offset) / span; };
+            auto y = [&](float v) { return baseline - std::clamp(level(v), -2., 2.) * rowHeight; };
+            std::vector<std::pair<double, bool>> clipped; // x, at top
             bool connected = false;
             const size_t bins = std::min<U64>(right - left, stride);
             for (size_t bin = 0; bin < bins; ++bin) {
@@ -459,37 +1388,34 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 ctx->lineTo(x, y(high));
                 ctx->lineTo(x, y(last));
                 connected = true;
+                const double a1 = level(low), a2 = level(high);
+                if (std::max(a1, a2) > .5) clipped.push_back({x, true});
+                if (std::min(a1, a2) < -.5) clipped.push_back({x, false});
             }
             ctx->stroke();
             ctx->restore();
-        }
-        for (size_t i = 0; i < positions.size(); ++i) {
-            if (positions[i] >= first + valid ||
-                (positions[i] < first && first - positions[i] >= lengths[i])) {
-                continue;
+            // Red ticks on the row edge where the trace leaves its row.
+            ctx->fillColor(.95, .30, .30, .95);
+            for (auto [x, atTop] : clipped) {
+                ctx->fillRect(x, atTop ? baseline - rowHeight / 2 : baseline + rowHeight / 2 - 3, 2, 3);
             }
-            if (eventChannels[i] &&
-                std::find(selected.begin(), selected.end(), eventChannels[i] - 1) == selected.end()) {
-                continue;
-            }
-            double x = left + double(std::max(first, positions[i]) - first) * (right - left) / stride;
-            ctx->strokeColor(.95, .67, .26, .8);
-            line(ctx, x, top - 8, x, bottom);
-            ctx->stroke();
-            ctx->fillColor(.99, .76, .43, 1);
-            label(ctx, std::min(x + 4., right - 125.), top - 13, eventNames[i]);
         }
-        if (mouseX >= left && mouseX < right && mouseY >= top && mouseY < bottom) {
+        drawScaleBars(rowHeight);
+        drawEventMarks(first, valid, stride);
+        if (hovering) {
             size_t j = (mouseX - left) * stride / (right - left);
-            size_t c = selected.at((mouseY - top) / rowHeight);
+            size_t r = std::min<size_t>((mouseY - top) / rowHeight, rows.size() - 1);
             if (j < valid) {
                 ctx->strokeColor(.78, .82, .85, .7);
                 line(ctx, mouseX, top, mouseX, bottom);
                 ctx->stroke();
                 ink();
-                label(ctx, 890, 25,
-                      jst::fmt::format("{}  {:.3f} s  {:.2f} µV", names[c], (first + j) / rate,
-                                       input.data<F32>()[c * stride + j]));
+                label(ctx, 430, 25,
+                      rowFilters[r].active()
+                          ? jst::fmt::format("{}  {:.3f} s {} {:.2f} µV  (filt {:.2f})", rows[r].label,
+                                             (first + j) / rate, clockAt(double(first + j)), raw[r][j], shown[r][j])
+                          : jst::fmt::format("{}  {:.3f} s {} {:.2f} µV", rows[r].label, (first + j) / rate,
+                                             clockAt(double(first + j)), raw[r][j]));
             }
         }
     }

@@ -7,6 +7,7 @@ struct RecordingControls {
     std::string filepath;
     F64 startSeconds = 0, windowSeconds = 10;
     bool playing = false;
+    bool paging = false;
 };
 struct TraceControls {
     std::string channels;
@@ -14,12 +15,25 @@ struct TraceControls {
     bool center = true;
     bool waterfall = false;
     bool allChannels = true;
+    std::string filter = "raw";
+    F64 highpassHz = 0.3, lowpassHz = 35;
+    std::string notch = "off";
+    std::string events;
+    std::string display = "traces";
+    F64 maxHz = 50;
+    bool bandGuides = true;
+    std::string estimator = "multitaper";
+    std::string scale = "absolute";
+    std::string montage = "custom";
+    F64 eogSpanUV = 300, emgSpanUV = 100;
+    bool negativeUp = false;
+    bool overview = false;
 };
 namespace Blocks {
 struct BrainVision : Block::Config, RecordingControls {
     JST_BLOCK_TYPE(eeg_brainvision_source);
     JST_BLOCK_DOMAIN("EEG");
-    JST_BLOCK_PARAMS(filepath, startSeconds, windowSeconds, playing);
+    JST_BLOCK_PARAMS(filepath, startSeconds, windowSeconds, playing, paging);
     JST_BLOCK_DESCRIPTION("BrainVision Source", "Browse a BrainVision recording.",
                           "Open a .vhdr header, seek in seconds and play or pause. Output is calibrated "
                           "in µV and shaped [channel, sample].")
@@ -28,7 +42,9 @@ struct Traces : Block::Config, TraceControls {
     JST_BLOCK_TYPE(eeg_trace_view);
     JST_BLOCK_DOMAIN("EEG");
     JST_BLOCK_NODE_SIZE(L);
-    JST_BLOCK_PARAMS(channels, spanUV, center, waterfall, allChannels);
+    JST_BLOCK_PARAMS(channels, spanUV, center, waterfall, allChannels, filter, highpassHz, lowpassHz,
+                     notch, events, display, maxHz, bandGuides,
+                     estimator, scale, montage, eogSpanUV, emgSpanUV, negativeUp, overview);
     JST_BLOCK_DESCRIPTION("EEG Trace View", "Stacked EEG waveforms and recording events.",
                           "Select channels in display order. Expand the view and hover for calibrated "
                           "sample values. Each row spans the configured voltage range.")
@@ -37,11 +53,13 @@ struct Traces : Block::Config, TraceControls {
 namespace Modules {
 struct BrainVision : Module::Config, RecordingControls {
     JST_MODULE_TYPE(eeg_brainvision_source);
-    JST_MODULE_PARAMS(filepath, startSeconds, windowSeconds, playing);
+    JST_MODULE_PARAMS(filepath, startSeconds, windowSeconds, playing, paging);
 };
 struct Traces : Module::Config, TraceControls {
     JST_MODULE_TYPE(eeg_trace_view);
-    JST_MODULE_PARAMS(channels, spanUV, center, waterfall, allChannels);
+    JST_MODULE_PARAMS(channels, spanUV, center, waterfall, allChannels, filter, highpassHz, lowpassHz,
+                      notch, events, display, maxHz, bandGuides,
+                      estimator, scale, montage, eogSpanUV, emgSpanUV, negativeUp, overview);
 };
 } // namespace Modules
 } // namespace Jetstream
