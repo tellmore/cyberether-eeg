@@ -147,6 +147,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     // Own reader for context around the window, so filters settle before the visible edge.
     std::unique_ptr<eeg::Recording> reader;
     std::vector<std::vector<float>> shown, raw; // per row, `valid` samples
+    std::vector<float> contextBefore, contextAfter; // waterfall: recording just outside the window
     std::vector<EEG::FilterSpec> rowFilters;
     U64 settings = 1, cachedSettings = 0, cachedFirst = 0, cachedValid = 0;
 
@@ -903,15 +904,39 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         const size_t count = names.size();
         // Anchor FFTs to recording frames, so overlapping playback windows share exact rows.
         const size_t maxRows = std::clamp<size_t>((4u << 20) / (bins * count), 1, bottom - top);
-        const U64 hop = std::max<U64>(n / 8, (stride - n) / maxRows + 1);
-        const U64 end = first + valid - n;
+        const U64 hop = std::max<U64>(n / 8, stride / maxRows + 1);
+        // Rows are centred on their segments. Read half a segment of recording beyond each edge
+        // so the first and last moments of the window get their own spectra rather than a
+        // stretched copy of the nearest row; only the recording's own ends are clamped.
+        U64 before = 0, after = 0;
+        if (reader) {
+            before = std::min<U64>(n / 2, first);
+            after = std::min<U64>(n / 2, frames - std::min(frames, first + valid));
+            try {
+                if (before) {
+                    contextBefore.resize(before * count);
+                    reader->read(first - before, before, contextBefore.data());
+                }
+                if (after) {
+                    contextAfter.resize(after * count);
+                    reader->read(first + valid, after, contextAfter.data());
+                }
+            } catch (const std::exception &e) {
+                JST_WARN("[EEG] Waterfall without context: {}", e.what());
+                reader.reset();
+                before = after = 0;
+            }
+        }
+        const U64 base = first - before, span = before + valid + after;
+        const U64 end = base + span - std::min<U64>(n, span);
         std::vector<U64> starts;
-        for (U64 t = first + (hop - first % hop) % hop; t <= end; t += hop) {
+        for (U64 t = base + (hop - base % hop) % hop; t <= end; t += hop) {
             starts.push_back(t);
         }
         if (starts.empty()) {
-            starts.push_back(first);
+            starts.push_back(base);
         }
+        std::vector<float> segment(n);
         // Rows are laid out by estimator, FFT size and bin count; any change invalidates them.
         if (cachedN != n || cachedBins != bins || cachedMethod != method) {
             spectra.clear();
@@ -928,7 +953,19 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             if (fresh) {
                 row->second.assign(count * bins, NAN); // NaN marks a missing spectrum.
                 for (size_t c = 0; c < count; ++c) {
-                    auto psd = (*rowEstimator)(input.data<F32>() + c * stride + (t - first), rate);
+                    const float *data = input.data<F32>() + c * stride;
+                    if (t < first || t + n > first + valid) { // segment extends into the context
+                        for (size_t j = 0; j < n; ++j) {
+                            const U64 f = t + j;
+                            segment[j] = f < first ? contextBefore[c * before + (f - base)]
+                                       : f < first + valid ? data[f - first]
+                                                           : contextAfter[c * after + (f - first - valid)];
+                        }
+                        data = segment.data();
+                    } else {
+                        data += t - first;
+                    }
+                    auto psd = (*rowEstimator)(data, rate);
                     for (size_t k = 0; k < bins && k < psd.size(); ++k) {
                         row->second[c * bins + k] = float(10 * std::log10(std::max(1e-20, psd[k])));
                     }
@@ -994,7 +1031,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                     continue;
                 }
                 auto idx = std::clamp<long>(
-                    std::lround((offset - double(starts.front() - first) - n / 2.) / hop), 0,
+                    std::lround((offset - (double(starts.front()) - double(first)) - n / 2.) / hop), 0,
                     starts.size() - 1);
                 auto *dest = tilePixels.data() + 4 * size_t(y) * pw;
                 const float *src = levels[idx] + c * bins;
