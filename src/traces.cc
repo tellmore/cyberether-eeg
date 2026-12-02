@@ -3,8 +3,11 @@
 #include <jetstream/flowgraph_environment.hh>
 #include <jetstream/render/base/window.hh>
 #include <jetstream/render/base/texture.hh>
+#include <jetstream/render/base/surface.hh>
+#include <jetstream/render/components/image.hh>
 #ifdef JST_OS_MAC
 #include <jetstream/render/devices/metal/texture.hh>
+#include <jetstream/render/devices/metal/surface.hh>
 #endif
 #include <jetstream/registry.hh>
 #include <jetstream/runtime_context_native_cpu.hh>
@@ -30,7 +33,13 @@
 
 namespace Jetstream::Modules {
 namespace {
-constexpr int width = 1280, height = 720, left = 84, right = 1250, plotTop = 69, bottom = 660;
+// Layout in points. The right and bottom edges follow the view size (see TraceView::applySize);
+// at the default 1280 x 720 they are 1250 and 660.
+constexpr int left = 84, plotTop = 69, rightMargin = 30, bottomMargin = 60;
+// Smallest layout in points; smaller views are drawn at a reduced scale instead.
+constexpr double minWidth = 1180, minHeight = 520;
+// Backing store capacity in device pixels. Larger views are rendered at a lower resolution and stretched.
+constexpr U64 maxPixelWidth = 3840, maxPixelHeight = 2160;
 // Overview strip (traces display): whole recording, 0–25 Hz, between the header and event lanes.
 constexpr int stripTop = 38, stripBottom = 98, overviewShift = 66;
 
@@ -83,12 +92,23 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     std::string overviewKey;
     std::vector<uint8_t> overviewImage; // cached RGBA strip
     size_t overviewImageDone = SIZE_MAX;
+    int overviewImageWidth = 0, overviewImageHeight = 0; // device pixels
     std::string overviewImageScale;
     const EEG::Overview *overviewImageJob = nullptr;
     std::vector<U64> positions, lengths, eventChannels;
     std::vector<size_t> selected, averaged; // channels read by rows; channels in the common average
-    std::vector<uint8_t> pixels;
-    std::shared_ptr<Render::Texture> texture;
+    // The view is laid out in points (width x height) and drawn at pixelScale device pixels per
+    // point into the top-left pixelWidth x pixelHeight of `pixels` (a maxPixelWidth-wide texture).
+    // An Image component scales that region onto a surface that follows the node's size.
+    int width = 1280, height = 720, right = 1250, bottom = 660;
+    int pixelWidth = 1280, pixelHeight = 720;
+    double pixelScale = 1;
+    Extent2D<U64> framebufferSize{1280, 720};
+    F32 surfaceScale = 1;
+    std::vector<uint8_t> pixels, tilePixels;
+    std::shared_ptr<Render::Texture> texture, framebufferTexture;
+    std::shared_ptr<Render::Surface> renderSurface;
+    std::shared_ptr<Render::Components::Image> imageComponent;
     std::unique_ptr<EEG::Canvas> context;
     double rate = 0;
     U64 frames = 0;
@@ -589,26 +609,75 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         if (!render() || texture) {
             return Result::SUCCESS;
         }
-        pixels.resize(width * height * 4);
+        auto &window = render();
+        pixels.assign(maxPixelWidth * maxPixelHeight * 4, 0);
         try {
-            context = std::make_unique<EEG::Canvas>(pixels.data(), width, height);
+            applySize();
         } catch (const std::exception& e) {
             JST_ERROR("[EEG] {}", e.what());
             return Result::ERROR;
         }
-        Render::Texture::Config config;
-        config.size = {width, height};
-        config.buffer = pixels.data();
-        JST_CHECK(render()->build(texture, config));
-        JST_CHECK(render()->bind(texture));
-        return surfaceCreateManifest({.id = "default", .size = {width, height}, .surface = texture});
+        {
+            Render::Texture::Config config;
+            config.size = {maxPixelWidth, maxPixelHeight};
+            config.buffer = pixels.data();
+            JST_CHECK(window->build(texture, config));
+            JST_CHECK(window->bind(texture));
+        }
+        {
+            Render::Components::Image::Config config;
+            config.texture = texture;
+            config.sourceAlpha = Render::Components::Image::SourceAlpha::PREMULTIPLIED;
+            JST_CHECK(window->build(imageComponent, config));
+            JST_CHECK(window->bind(imageComponent));
+        }
+        {
+            Render::Texture::Config config;
+            config.size = framebufferSize;
+            JST_CHECK(window->build(framebufferTexture, config));
+        }
+        {
+            Render::Surface::Config config;
+            config.framebuffer = framebufferTexture;
+            config.multisampled = false;
+            config.retained = true;
+            config.clearColor = {.055f, .085f, .105f, 1.f};
+            JST_CHECK(imageComponent->surface(config));
+            JST_CHECK(window->build(renderSurface, config));
+            JST_CHECK(window->bind(renderSurface));
+        }
+        return surfaceCreateManifest({.id = "default", .size = framebufferSize, .surface = framebufferTexture});
+    }
+    // Lays the view out for the current framebuffer size and display scale, keeping text at its
+    // usual size in points, and recreates the canvas over the matching region of `pixels`.
+    void applySize() {
+        const double fx = double(std::max<U64>(framebufferSize.x, 16)), fy = double(std::max<U64>(framebufferSize.y, 16));
+        double scale = surfaceScale > 0 && std::isfinite(surfaceScale) ? surfaceScale : 1.0;
+        scale = std::min({scale, fx / minWidth, fy / minHeight});
+        width = int(fx / scale);
+        height = int(fy / scale);
+        right = width - rightMargin;
+        bottom = height - bottomMargin;
+        const double fit = std::min({1.0, double(maxPixelWidth) / fx, double(maxPixelHeight) / fy});
+        pixelWidth = std::clamp(int(fx * fit), 1, int(maxPixelWidth));
+        pixelHeight = std::clamp(int(fy * fit), 1, int(maxPixelHeight));
+        pixelScale = scale * fit;
+        context.reset();
+        context = std::make_unique<EEG::Canvas>(pixels.data(), pixelWidth, pixelHeight, int(maxPixelWidth * 4), pixelScale);
+        overviewImageDone = SIZE_MAX;
+        redraw = true;
     }
     Result destroy() override {
         overviewJob.reset(); // stops and joins the worker
-        if (render() && texture) {
-            JST_CHECK(render()->unbind(texture));
-            texture.reset();
+        if (render()) {
+            if (renderSurface) JST_CHECK(render()->unbind(renderSurface));
+            if (imageComponent) JST_CHECK(render()->unbind(imageComponent));
+            if (texture) JST_CHECK(render()->unbind(texture));
         }
+        renderSurface.reset();
+        imageComponent.reset();
+        framebufferTexture.reset();
+        texture.reset();
         return Result::SUCCESS;
     }
     Result computeSubmit() override {
@@ -619,7 +688,27 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         if (!texture) {
             return Result::SUCCESS;
         }
-        surfaceConsumeSurfaceEvents();
+        bool resized = false;
+        for (const auto &event : surfaceConsumeSurfaceEvents()) {
+            if (event.type != SurfaceEventType::Resize || event.size.x == 0 || event.size.y == 0) {
+                continue;
+            }
+            if (event.size != framebufferSize || std::abs(event.scale - surfaceScale) > 1e-6f) {
+                framebufferSize = event.size;
+                surfaceScale = event.scale;
+                resized = true;
+            }
+        }
+        if (resized) {
+            renderSurface->size(framebufferSize);
+            JST_CHECK(surfaceUpdateManifestSize("default", framebufferSize));
+            try {
+                applySize();
+            } catch (const std::exception &e) {
+                JST_ERROR("[EEG] {}", e.what());
+                return Result::ERROR;
+            }
+        }
         for (const auto &event : surfaceConsumeInputEvents()) {
             if (auto key = std::get_if<KeyEvent>(&event); key && key->type == KeyEventType::Press) {
                 handleKey(key->key);
@@ -655,7 +744,16 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
         redraw = false;
         context->flush();
-        return texture->fill();
+        JST_CHECK(texture->fillRow(0, U64(pixelHeight)));
+        // Map the drawn region of the texture exactly onto the surface.
+        const F32 fx = F32(framebufferSize.x), fy = F32(framebufferSize.y);
+        JST_CHECK(imageComponent->update({fx, fy}, {0, 0},
+                                         {0, 0, F32(maxPixelWidth) * fx / F32(pixelWidth),
+                                          F32(maxPixelHeight) * fy / F32(pixelHeight)},
+                                         0, 1));
+        JST_CHECK(imageComponent->present());
+        renderSurface->invalidate();
+        return Result::SUCCESS;
     }
 
     // Band edges as faint lines across [y0, y1]; Greek labels centred on each band at labelY.
@@ -850,7 +948,6 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             return tables;
         }();
         const auto &palette = palettes[relative];
-        ctx->flush();
         std::vector<std::array<int, 4>> tiles;
         std::vector<float> reference(bins, 0.f), column;
         for (size_t tile = 0; tile < (grid ? count : 1); ++tile) {
@@ -883,20 +980,23 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 std::nth_element(column.begin(), column.begin() + column.size() / 2, column.end());
                 reference[k] = column[column.size() / 2];
             }
-            std::vector<size_t> xbins(x1 - x0);
-            for (int x = x0; x < x1; ++x) {
-                xbins[x - x0] =
-                    std::min(bins - 1, size_t(std::round((x - x0 + .5) / (x1 - x0) * topHz / binHz)));
+            // Render the tile at device resolution and draw it as an image.
+            const int pw = std::max(1, int(std::lround((x1 - x0) * pixelScale)));
+            const int ph = std::max(1, int(std::lround((y1 - y0) * pixelScale)));
+            std::vector<size_t> xbins(pw);
+            for (int x = 0; x < pw; ++x) {
+                xbins[x] = std::min(bins - 1, size_t(std::round((x + .5) / pw * topHz / binHz)));
             }
-            for (int y = y0; y < y1; ++y) {
-                double offset = (y1 - y - .5) * stride / (y1 - y0);
+            tilePixels.assign(size_t(pw) * ph * 4, 0); // transparent where no data (past the end)
+            for (int y = 0; y < ph; ++y) {
+                double offset = (ph - y - .5) * stride / ph;
                 if (offset >= valid) {
                     continue;
                 }
                 auto idx = std::clamp<long>(
                     std::lround((offset - double(starts.front() - first) - n / 2.) / hop), 0,
                     starts.size() - 1);
-                auto *dest = pixels.data() + 4 * (y * width + x0);
+                auto *dest = tilePixels.data() + 4 * size_t(y) * pw;
                 const float *src = levels[idx] + c * bins;
                 for (auto k : xbins) {
                     const float v = src[k];
@@ -907,6 +1007,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                     dest += 4;
                 }
             }
+            ctx->image(tilePixels.data(), pw, ph, x0, y0, x1 - x0, y1 - y0);
         }
         for (const auto &t : tiles) {
             if (bandGuides) {
@@ -933,7 +1034,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
         label(ctx, 5, top - 22, "Time (s)");
         label(ctx, left, bottom + 52, "Frequency (Hz)");
-        label(ctx, 640, bottom + 52, estimatorLabel(n));
+        label(ctx, width / 2, bottom + 52, estimatorLabel(n));
     }
 
     bool showOverview() const { return overview && display == "traces" && !sourcePath.empty(); }
@@ -967,10 +1068,12 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         const auto &job = *overviewJob;
         const size_t done = job.done();
         const bool relative = scale == "relative";
-        if (overviewImageJob == &job && overviewImageDone == done && overviewImageScale == scale) {
+        const int w = std::max(1, int(std::lround((right - left) * pixelScale)));
+        const int h = std::max(1, int(std::lround((stripBottom - stripTop) * pixelScale)));
+        if (overviewImageJob == &job && overviewImageDone == done && overviewImageScale == scale &&
+            overviewImageWidth == w && overviewImageHeight == h) {
             return;
         }
-        const int w = right - left, h = stripBottom - stripTop;
         overviewImage.assign(size_t(w) * h * 4, 0);
         const auto cells = job.snapshot();
         const size_t bins = job.bins(), columns = job.columns();
@@ -1018,6 +1121,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         overviewImageJob = &job;
         overviewImageDone = done;
         overviewImageScale = scale;
+        overviewImageWidth = w;
+        overviewImageHeight = h;
     }
     void drawOverview(U64 first, U64 stride) {
         auto ctx = context.get();
@@ -1033,12 +1138,9 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             return;
         }
         buildOverviewImage();
-        ctx->flush();
         const int w = right - left;
-        for (int y = stripTop; y < stripBottom; ++y) {
-            std::memcpy(pixels.data() + 4 * (size_t(y) * width + left),
-                        overviewImage.data() + 4 * size_t(y - stripTop) * w, size_t(w) * 4);
-        }
+        ctx->image(overviewImage.data(), overviewImageWidth, overviewImageHeight, left, stripTop, w,
+                   stripBottom - stripTop);
         // Event ticks along the bottom edge, then the current window as a box.
         for (size_t i = 0; i < positions.size(); ++i) {
             if (!eventApplies(i) || eventTypes[i] == "New Segment") continue;

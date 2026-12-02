@@ -1,7 +1,9 @@
 // Render the EEG Trace View surface to PPM images with arbitrary block settings, for visual review.
 //   snapshot bundle.cep viewer.yml recording.vhdr out-prefix [step ...]
 // Each step is `block.key=value` (applied in order) or `@name` (capture to out-prefix-name.ppm),
-// `wait:ms` (keep presenting while background work runs), `click:x,y` (normalized surface click) or `key:Name` (Left, Right, PageUp, PageDown, N, P, Home, End).
+// `wait:ms` (keep presenting while background work runs), `click:x,y` (normalized surface click),
+// `key:Name` (Left, Right, PageUp, PageDown, N, P, Home, End) or `size:W,H,SCALE` (resize the view
+// to W x H framebuffer pixels at SCALE pixels per point, as CyberEther does for a node or window).
 // Values `true`/`false` become booleans, numbers become F64 and anything else a string;
 // a leading ' forces a string (key='60).
 #include <jetstream/instance.hh>
@@ -67,6 +69,16 @@ int main(int argc, char **argv) try {
             float x = std::stof(step.substr(6, comma - 6)), y = std::stof(step.substr(comma + 1));
             block("traces").surfaces.at(0)->pushInputEvent(
                 MouseEvent{.type = MouseEventType::Click, .button = MouseButton::Left, .position = {x, y}});
+            settle();
+            continue;
+        }
+        if (step.starts_with("size:")) {
+            auto a = step.find(',', 5), b = step.find(',', a + 1);
+            SurfaceEvent resize;
+            resize.type = SurfaceEventType::Resize;
+            resize.size = {std::stoull(step.substr(5, a - 5)), std::stoull(step.substr(a + 1, b - a - 1))};
+            resize.scale = b == step.npos ? 1.f : std::stof(step.substr(b + 1));
+            block("traces").surfaces.at(0)->pushSurfaceEvent(resize);
             settle();
             continue;
         }

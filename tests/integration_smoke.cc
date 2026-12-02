@@ -188,7 +188,29 @@ int main(int argc, char** argv) try {
     surface->pushInputEvent(MouseEvent{.type=MouseEventType::Click,.button=MouseButton::Left,.position={(84+0.5f*1166)/1280.f,60/720.f}});
     for(int i=0;i<3;++i){ ok(instance->present(),"present click"); compute(); }
     require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==10000, "overview click centres the window");
+    // A 2x (Retina/HiDPI) node of 1280 x 720 points: the surface follows the framebuffer size and
+    // the layout is unchanged in points, so every coordinate doubles in pixels.
+    SurfaceEvent resize;
+    resize.type=SurfaceEventType::Resize;
+    resize.size={2560,1440};
+    resize.scale=2;
+    surface->pushSurfaceEvent(resize);
+    ok(graph->blockReconfigure("recording", {{"startSeconds",F64{0}}}), "seek start");
+    compute();
+    for(int i=0;i<4;++i) ok(instance->present(),"present resized");
+    {
+        auto texture = state("traces").surfaces.at(0)->manifests().at(0).surface;
+        Extent2D<U64> size;
+        std::vector<U8> big;
+        ok(graph->view().capture(texture,size,big), "capture resized texture");
+        require(size.x==2560 && size.y==1440 && big.size()==2560*1440*4, "surface follows the view size");
+        auto bigGreen=[&](double hz){ int y=int(2*(98-hz/25*60)); return int(big[(size_t(y)*2560+2*667)*4+1]); };
+        require(bigGreen(10)>bigGreen(12.5)+80, "resized overview shows the 10 Hz band");
+    }
+    surface->pushInputEvent(MouseEvent{.type=MouseEventType::Click,.button=MouseButton::Left,.position={(84+0.5f*1166)/1280.f,60/720.f}});
+    for(int i=0;i<3;++i){ ok(instance->present(),"present click"); compute(); }
+    require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==10000, "resized overview click centres the window");
     ok(instance->stop(), "stop");
     ok(instance->destroy(), "destroy");
-    std::cout << "PASS: plugin, calibration, traces, event timing, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF.\n";
+    std::cout << "PASS: plugin, calibration, traces, event timing, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
 } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }

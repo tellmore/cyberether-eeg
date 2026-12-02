@@ -71,19 +71,23 @@ class Canvas {
     }
 #endif
 public:
-    Canvas(uint8_t* pixels, int width, int height)
+    // Draws into `width` x `height` device pixels at `pixels` (rows `stride` bytes apart). All
+    // coordinates are in points: one point is `scale` device pixels.
+    Canvas(uint8_t* pixels, int width, int height, int stride = 0, double scale = 1)
 #ifdef _WIN32
-        : bitmap(width, height, width * 4, PixelFormat32bppPARGB, pixels), graphics(&bitmap)
+        : bitmap(width, height, stride ? stride : width * 4, PixelFormat32bppPARGB, pixels), graphics(&bitmap)
 #endif
     {
+        if (!stride) stride = width * 4;
 #ifdef _WIN32
         if (bitmap.GetLastStatus() != Gdiplus::Ok || graphics.GetLastStatus() != Gdiplus::Ok)
             throw std::runtime_error("Cannot create Windows trace canvas.");
         graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        graphics.ScaleTransform(float(scale), float(scale));
 #else
         auto space = CGColorSpaceCreateDeviceRGB();
-        context = CGBitmapContextCreate(pixels, width, height, 8, width * 4, space,
+        context = CGBitmapContextCreate(pixels, width, height, 8, stride, space,
             CGBitmapInfo(kCGImageAlphaPremultipliedLast) | kCGBitmapByteOrder32Big);
         CGColorSpaceRelease(space);
         font = CTFontCreateWithName(CFSTR("Helvetica"), 17, nullptr);
@@ -95,7 +99,7 @@ public:
             throw std::runtime_error("Cannot create Mac trace canvas.");
         }
         CGContextTranslateCTM(context, 0, height);
-        CGContextScaleCTM(context, 1, -1);
+        CGContextScaleCTM(context, scale, -scale);
 #endif
     }
     Canvas(const Canvas&) = delete;
@@ -184,6 +188,40 @@ public:
         graphics.Flush(Gdiplus::FlushIntentionSync);
 #else
         CGContextFlush(context);
+#endif
+    }
+    // Draws a top-down, premultiplied RGBA image of w x h pixels into the rectangle (x, y, dw, dh)
+    // in points, without smoothing.
+    void image(const uint8_t* rgba, int w, int h, double x, double y, double dw, double dh) {
+        if (w <= 0 || h <= 0) return;
+#ifdef _WIN32
+        std::vector<uint8_t> bgra(rgba, rgba + size_t(w) * h * 4);
+        for (size_t i = 0; i < bgra.size(); i += 4) std::swap(bgra[i], bgra[i + 2]);
+        Gdiplus::Bitmap source(w, h, w * 4, PixelFormat32bppPARGB, bgra.data());
+        const auto interpolation = graphics.GetInterpolationMode();
+        const auto offset = graphics.GetPixelOffsetMode();
+        graphics.SetInterpolationMode(Gdiplus::InterpolationModeNearestNeighbor);
+        graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        graphics.DrawImage(&source, Gdiplus::RectF(float(x), float(y), float(dw), float(dh)));
+        graphics.SetInterpolationMode(interpolation);
+        graphics.SetPixelOffsetMode(offset);
+#else
+        auto provider = CGDataProviderCreateWithData(nullptr, rgba, size_t(w) * h * 4, nullptr);
+        auto space = CGColorSpaceCreateDeviceRGB();
+        auto picture = CGImageCreate(w, h, 8, 32, size_t(w) * 4, space,
+            CGBitmapInfo(kCGImageAlphaPremultipliedLast) | kCGBitmapByteOrder32Big, provider, nullptr, false,
+            kCGRenderingIntentDefault);
+        CGColorSpaceRelease(space);
+        CGDataProviderRelease(provider);
+        if (!picture) return;
+        // The context is flipped (y down); flip back locally so the image is upright.
+        CGContextSaveGState(context);
+        CGContextSetInterpolationQuality(context, kCGInterpolationNone);
+        CGContextTranslateCTM(context, x, y + dh);
+        CGContextScaleCTM(context, 1, -1);
+        CGContextDrawImage(context, CGRectMake(0, 0, dw, dh), picture);
+        CGContextRestoreGState(context);
+        CGImageRelease(picture);
 #endif
     }
     // Draws UTF-8 text with its baseline at y. `small` selects the 13 px annotation font.
