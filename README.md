@@ -29,25 +29,17 @@ The launchers load the plugin for that session and save an editable flowgraph pe
 
 The [PhysioNet demo](examples/physionet/README.md) downloads one public 64-channel motor-imagery run, prepares it for CyberEther, and walks through its event markers and waterfall display.
 
-## Viewer screenshots
+## Viewer videos
 
-These views show subject 001, run 04 from PhysioNet’s EEG Motor Movement/Imagery Dataset. The screenshots capture the plot surfaces rendered by CyberEther.
+These clips show subject 001, run 04 from PhysioNet’s EEG Motor Movement/Imagery Dataset, played in real time. They are rendered frame by frame from the plot surface CyberEther displays.
 
-**Traces** show C3, Cz and C4 in the first ten seconds with the Sleep display filter (0.3–35 Hz). Task periods are shaded by condition (T0 rest, T2 right-fist imagery) and the whole-run spectrogram overview sits above them, with the current window boxed.
-
-
+**Traces:** C3, Cz and C4 play from 0 to 15 seconds with the Sleep display filter (0.3–35 Hz). Task periods are shaded by condition (T0 rest, T1 left-fist and T2 right-fist imagery) as they scroll past. The box in the whole-run spectrogram overview above follows the current window.
 
 https://github.com/user-attachments/assets/0e3c4b80-9e1f-4bea-8ac3-bee3f43686a2
 
-
-
-**Spectral waterfall** shows multitaper spectra for all 64 channels across the same time window, with band guides above each column and task onsets as coloured lines. Click a tile to enlarge it.
-
-
+**Spectral waterfall:** multitaper spectra for all 64 channels play with band guides above each column and task onsets as coloured lines. After 6 seconds the CP4 tile is clicked (outlined in white) and expands to a full-size waterfall with frequency and time axes, which keeps playing. Clicking it again returns to the grid.
 
 https://github.com/user-attachments/assets/5e077b25-8aa6-4004-8239-32b6a419dddb
-
-
 
 The recording is from Schalk (2009), EEG Motor Movement/Imagery Dataset, version 1.0.0, PhysioNet. [Dataset DOI and license](https://doi.org/10.13026/C28G6P)
 
