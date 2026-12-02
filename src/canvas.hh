@@ -57,12 +57,12 @@ class Canvas {
     CGContextRef context = nullptr;
     CTFontRef font = nullptr, smallFont = nullptr;
     // Caller releases the returned line.
-    CTLineRef makeLine(const std::string& value, bool small) const {
+    CTLineRef makeLine(const std::string& value, bool compact) const {
         auto str = CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8*>(value.data()),
             value.size(), kCFStringEncodingUTF8, false);
         if (!str) return nullptr;
         const void* keys[] = {kCTFontAttributeName, kCTForegroundColorFromContextAttributeName};
-        const void* vals[] = {small ? smallFont : font, kCFBooleanTrue};
+        const void* vals[] = {compact ? smallFont : font, kCFBooleanTrue};
         auto attrs = CFDictionaryCreate(nullptr, keys, vals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
         auto attributed = CFAttributedStringCreate(nullptr, str, attrs);
         auto row = CTLineCreateWithAttributedString(attributed);
@@ -195,9 +195,9 @@ public:
     void image(const uint8_t* rgba, int w, int h, double x, double y, double dw, double dh) {
         if (w <= 0 || h <= 0) return;
 #ifdef _WIN32
-        std::vector<uint8_t> bgra(rgba, rgba + size_t(w) * h * 4);
-        for (size_t i = 0; i < bgra.size(); i += 4) std::swap(bgra[i], bgra[i + 2]);
-        Gdiplus::Bitmap source(w, h, w * 4, PixelFormat32bppPARGB, bgra.data());
+        // The target canvas stores RGBA by handing GDI+ red/blue-swapped colors (see color()), so
+        // pass the RGBA source as is: GDI+ reads it with the same swap and writes it back unchanged.
+        Gdiplus::Bitmap source(w, h, w * 4, PixelFormat32bppPARGB, const_cast<uint8_t*>(rgba));
         const auto interpolation = graphics.GetInterpolationMode();
         const auto offset = graphics.GetPixelOffsetMode();
         graphics.SetInterpolationMode(Gdiplus::InterpolationModeNearestNeighbor);
@@ -224,17 +224,17 @@ public:
         CGImageRelease(picture);
 #endif
     }
-    // Draws UTF-8 text with its baseline at y. `small` selects the 13 px annotation font.
-    void text(double x, double y, const std::string& value, bool small = false) {
+    // Draws UTF-8 text with its baseline at y. `compact` selects the 13 px annotation font.
+    void text(double x, double y, const std::string& value, bool compact = false) {
 #ifdef _WIN32
         auto wide = widen(value);
         if (wide.empty()) return;
-        auto& f = small ? smallFont : font;
+        auto& f = compact ? smallFont : font;
         Gdiplus::SolidBrush brush(fill);
         graphics.DrawString(wide.data(), int(wide.size()), &f,
-                            Gdiplus::PointF(float(x), float(y - (small ? 13 : 17))), &brush);
+                            Gdiplus::PointF(float(x), float(y - (compact ? 13 : 17))), &brush);
 #else
-        auto row = makeLine(value, small);
+        auto row = makeLine(value, compact);
         if (!row) return;
         CGContextSetTextMatrix(context, CGAffineTransformMakeScale(1, -1));
         CGContextSetTextPosition(context, x, y);
@@ -243,16 +243,16 @@ public:
 #endif
     }
     // Advance width of text in pixels, for laying out labels without overlap.
-    double textWidth(const std::string& value, bool small = false) {
+    double textWidth(const std::string& value, bool compact = false) {
 #ifdef _WIN32
         auto wide = widen(value);
         if (wide.empty()) return 0;
         Gdiplus::RectF bounds;
-        graphics.MeasureString(wide.data(), int(wide.size()), small ? &smallFont : &font,
+        graphics.MeasureString(wide.data(), int(wide.size()), compact ? &smallFont : &font,
                                Gdiplus::PointF(0, 0), &bounds);
         return bounds.Width;
 #else
-        auto row = makeLine(value, small);
+        auto row = makeLine(value, compact);
         if (!row) return 0;
         double width = CTLineGetTypographicBounds(row, nullptr, nullptr, nullptr);
         CFRelease(row);
