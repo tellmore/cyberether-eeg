@@ -2,11 +2,11 @@
 """Run the EEG plugin test suite after building with tools/build.py (macOS) or
 tools/build_windows.py (Windows x64).
 
-    python3 tools/run_tests.py [--reference DIR] [--snapshots RECORDING.vhdr]
+    python3 tools/run_tests.py [--reference FIRST.vhdr SECOND.vhdr] [--snapshots RECORDING.vhdr]
 
 Runs the DSP unit tests, then the GPU integration test against a freshly generated
-synthetic recording. --reference adds the RefEEG reference-recording regression (macOS only;
-needs reference_a.vhdr and reference_b.vhdr in DIR). --snapshots renders a
+synthetic recording. --reference adds the regression against the two private reference recordings
+the checks in tests/recording_smoke.cc were written for (macOS only). --snapshots renders a
 few PNG/PPM views of any recording into build/snapshots for visual review.
 """
 import argparse
@@ -18,7 +18,8 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-parser.add_argument("--reference", type=Path, help="RefEEG Raw folder for the reference-recording regression")
+parser.add_argument("--reference", type=Path, nargs=2, metavar=("FIRST", "SECOND"),
+                    help="the two reference recordings for the regression in tests/recording_smoke.cc")
 parser.add_argument("--snapshots", type=Path, help="recording to render for visual review")
 args = parser.parse_args()
 
@@ -57,8 +58,8 @@ with tempfile.TemporaryDirectory() as tmp:
     run("GPU integration test (synthetic recording)",
         [integration, bundle, graph, Path(tmp) / "synthetic.vhdr", Path(tmp) / "capture"])
 if args.reference:
-    run("RefEEG reference recordings", [exe("recording_smoke"), bundle, graph, args.reference / "reference_a.vhdr",
-                                        args.reference / "reference_b.vhdr", build / "reference-capture.ppm"])
+    run("Reference recordings", [exe("recording_smoke"), bundle, graph, *args.reference,
+                                 build / "reference-capture.ppm"])
 if args.snapshots:
     out = root / "build/snapshots"
     out.mkdir(parents=True, exist_ok=True)

@@ -92,7 +92,7 @@ for this plugin only; it is not a general CyberEther backend development SDK.
 
 ## Validation
 
-Run `python3 tools/run_tests.py` after building (on Windows, `python tools\run_tests.py` after `tools/build_windows.py`). It runs the DSP unit tests (on Mac also with the portable FFT that Windows uses) and the GPU integration test with a freshly generated synthetic recording. On Mac, `--reference DIR` adds the RefEEG reference-recording regression. `--snapshots RECORDING.vhdr` renders trace, waterfall and PSD images into `build/snapshots`. `tests/dsp_reference.py` compares the filters and Welch estimate against SciPy (`uv run tests/dsp_reference.py DIR` after `dsp_test dump DIR`). On a Mac with mingw-w64, `python3 tools/windows_syntax_check.py CYBERETHER_SOURCE` compiles every source's Windows branches before a Windows build.
+Run `python3 tools/run_tests.py` after building (on Windows, `python tools\run_tests.py` after `tools/build_windows.py`). It runs the DSP unit tests (on Mac also with the portable FFT that Windows uses) and the GPU integration test with a freshly generated synthetic recording. On Mac, `--reference FIRST.vhdr SECOND.vhdr` adds the regression against two private reference recordings. `--snapshots RECORDING.vhdr` renders trace, waterfall and PSD images into `build/snapshots`. `tests/dsp_reference.py` compares the filters and Welch estimate against SciPy (`uv run tests/dsp_reference.py DIR` after `dsp_test dump DIR`). On a Mac with mingw-w64, `python3 tools/windows_syntax_check.py CYBERETHER_SOURCE` compiles every source's Windows branches before a Windows build.
 
 
 Windows integration tests exercise the installed runtime and Vulkan texture capture with a synthetic recording: calibrated samples, trace colors, marker timing, a known 10 Hz spectral peak, grid expansion/restoration, seeking, play/pause, channel selection, and final-window NaN padding. The reader was also checked against a PyCorder recording with a `-1` marker channel. Personal recordings are not included.
@@ -100,3 +100,7 @@ Windows integration tests exercise the installed runtime and Vulkan texture capt
 `tests/make_synthetic.py` creates the synthetic fixture; `tests/integration_smoke.cc` contains the GPU integration check. The existing `tests/recording_smoke.cc` is a Mac test tied to specific reference recordings. Mac validation also passed the synthetic GPU integration check and the reference-recording regression checks.
 
 The viewer retains CoreGraphics/CoreText drawing and Accelerate FFT on Mac. Windows uses GDI+ drawing and a radix-2 FFT with the same normalization. Platform-specific binaries are packaged separately.
+
+## License
+
+MIT; see [LICENSE](LICENSE). The plugin builds against [CyberEther](https://github.com/luigifcruz/CyberEther) (MIT) and its bundled [{fmt}](https://github.com/fmtlib/fmt) (MIT). The demo recording and screenshots come from PhysioNet under the Open Data Commons Attribution License v1.0 (credited above).

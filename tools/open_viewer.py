@@ -25,7 +25,7 @@ if header is None and sys.platform == 'win32':
         raise SystemExit(0)
     header = Path(choice)
 if header is None:
-    choices = sorted((Path.home() / "Library/CloudStorage").glob("*/reference/Raw"))
+    choices = [root / "recordings"] if (root / "recordings").is_dir() else []
     # Pass the directory as an argument so AppleScript need not interpret path text.
     chooser = '''on run argv
         try

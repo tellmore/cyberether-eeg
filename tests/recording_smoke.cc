@@ -1,4 +1,5 @@
-// Integration check for the RefEEG reference recording, including the Metal trace surface.
+// Integration check against two private 64-channel, 1 kHz reference recordings (the expected lengths,
+// markers and channel names are specific to them), including the Metal trace surface.
 #include <jetstream/instance.hh>
 #include <jetstream/plugin.hh>
 #include <jetstream/flowgraph_view.hh>
@@ -20,8 +21,7 @@ static void success(Result result, const std::string &message) {
 }
 int main(int argc, char **argv) try {
     if (argc != 6) {
-        throw std::runtime_error("Usage: recording_smoke plugin.cep viewer.yml reference_a.vhdr "
-                                 "reference_b.vhdr capture.ppm");
+        throw std::runtime_error("Usage: recording_smoke plugin.cep viewer.yml first.vhdr second.vhdr capture.ppm");
     }
     success(Plugin::Load(argv[1]), "load plugin");
     auto instance = std::make_shared<Instance>();

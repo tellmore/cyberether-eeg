@@ -43,7 +43,7 @@ int main(int argc, char **argv) {
     check(effective({0.3, 100, 60}, rate) == FilterSpec{0.3, 0, 60}, "effective() reports applied cutoffs");
 
     std::cout << "Zero-phase filtering\n";
-    // 10 Hz tone on a large DC offset (as in RefEEG, about -28 mV): the HP+LP output is the tone,
+    // 10 Hz tone on a large DC offset (as in some amplifier recordings, about -28 mV): the HP+LP output is the tone,
     // with no phase shift and no step transient from the offset.
     const size_t count = 1600;
     std::vector<double> x(count), tone(count);
