@@ -9,6 +9,11 @@
 #include <iostream>
 #include <thread>
 using namespace Jetstream;
+#ifdef _WIN32
+// Declared here rather than via <windows.h>, whose macros (ERROR, ...) clash with Jetstream headers.
+extern "C" __declspec(dllimport) void* __stdcall GetCurrentProcess();
+extern "C" __declspec(dllimport) int __stdcall TerminateProcess(void* process, unsigned int code);
+#endif
 void require(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
 void ok(Result r, const char* message) { require(r == Result::SUCCESS || r == Result::RELOAD, message); }
 int main(int argc, char** argv) try {
@@ -215,4 +220,12 @@ int main(int argc, char** argv) try {
     ok(instance->stop(), "stop");
     ok(instance->destroy(), "destroy");
     std::cout << "PASS: plugin, calibration, traces, event timing, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
+#ifdef _WIN32
+    // CyberEther 2.0.0 destroys its Vulkan backend in jetstream.dll's DLL shutdown, after the NVIDIA
+    // driver has detached, and crashes with 0xC0000005. Everything above has already been torn down
+    // explicitly. std::exit and std::_Exit still run DLL shutdown, so end the process without it.
+    std::cout.flush();
+    std::cerr.flush();
+    TerminateProcess(GetCurrentProcess(), 0);
+#endif
 } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }

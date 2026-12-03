@@ -42,7 +42,7 @@ failures = []
 
 def run(title, command):
     print(f"\n== {title}")
-    result = subprocess.run([str(c) for c in command], env=env, capture_output=True, text=True)
+    result = subprocess.run([str(c) for c in command], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
     lines = [l for l in (result.stdout + result.stderr).splitlines()
              if not l.startswith("JETSTREAM [INFO]") and "still has" not in l]
     print("\n".join(lines[-12:]))
