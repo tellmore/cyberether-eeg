@@ -12,6 +12,10 @@ from tempfile import NamedTemporaryFile
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("header", type=Path, nargs="?")
+parser.add_argument("--filter", choices=["raw", "sleep", "erp", "mi", "custom"],
+                    help="display filter to open with: raw, sleep (the default for new recordings), "
+                         "erp (0.1-30 Hz), mi (motor imagery, 8-30 Hz) or custom; saved in the "
+                         "recording's flowgraph")
 args = parser.parse_args()
 header = args.header
 if header is None and sys.platform == 'win32':
@@ -78,4 +82,31 @@ if not graph.exists():
         pass
     finally:
         os.unlink(draft.name)
+def set_filter(text, value):
+    """Set the trace view's display filter in flowgraph YAML text, or return None."""
+    start = re.search(r"(?m)^(\s+)module: eeg_trace_view$", text)
+    if not start:
+        return None
+    indent = start.group(1)
+    # The block ends at the next flowgraph entry or top-level key.
+    end = re.compile(rf"(?m)^(?:\S|{indent[:-2]}- )").search(text, start.end())
+    stop = end.start() if end else len(text)
+    block = text[start.start():stop]
+    if re.search(rf"(?m)^{indent}  filter:", block):
+        block = re.sub(rf"(?m)^({indent}  filter:).*$", rf"\g<1> {value}", block, count=1)
+    elif re.search(rf"(?m)^{indent}config:\n", block):
+        block = re.sub(rf"(?m)^{indent}config:\n", rf"\g<0>{indent}  filter: {value}\n", block, count=1)
+    else:
+        block = re.sub(rf"(?m)^{indent}provider:.*\n", rf"\g<0>{indent}config:\n{indent}  filter: {value}\n",
+                       block, count=1)
+        if "config:" not in block:
+            return None
+    return text[:start.start()] + block + text[stop:]
+
+
+if args.filter:
+    text = set_filter(graph.read_text(encoding="utf-8"), args.filter)
+    if text is None:
+        parser.error(f"Cannot set the display filter in {graph}.")
+    graph.write_text(text, encoding="utf-8")
 raise SystemExit(subprocess.run([app, "--plugin", plugin, graph]).returncode)

@@ -80,6 +80,8 @@ int main(int argc, char** argv) try {
     require(std::abs(tensor.data<F32>()[25]-100.f) < .001, "output tensor stays raw");
     ok(graph->blockReconfigure("traces", {{"filter",std::string("sleep")},{"notch",std::string("60")}}), "sleep preset");
     require(rowSpan(capture("-sleep"),0,4)>100, "sleep preset keeps the 10 Hz tone");
+    ok(graph->blockReconfigure("traces", {{"filter",std::string("mi")}}), "motor-imagery preset");
+    require(rowSpan(capture("-mi"),0,4)>100, "motor-imagery preset keeps the 10 Hz tone");
     ok(graph->blockReconfigure("traces", {{"filter",std::string("raw")},{"notch",std::string("off")}}), "raw again");
     // Montage expressions: C3-C3 is flat; C3 alone spans its row.
     ok(graph->blockReconfigure("traces", {{"channels",std::string("C3-C3, C3, Cz-avg, O1:eog")}}), "derivations");

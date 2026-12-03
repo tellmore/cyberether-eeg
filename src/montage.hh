@@ -219,6 +219,9 @@ inline FilterSpec presetFilter(const std::string &preset, Kind kind, const Filte
     if (preset == "erp") {
         return kind == Kind::Misc ? FilterSpec{} : FilterSpec{0.1, 30, custom.notchHz};
     }
+    if (preset == "mi") { // motor imagery: mu (8–12 Hz) and beta (13–30 Hz) sensorimotor rhythms
+        return kind == Kind::Misc ? FilterSpec{} : FilterSpec{8, 30, custom.notchHz};
+    }
     if (preset == "custom") {
         return custom;
     }
