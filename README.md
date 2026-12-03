@@ -33,13 +33,9 @@ The [PhysioNet demo](examples/physionet/README.md) downloads one public 64-chann
 
 These clips show subject 001, run 04 from PhysioNet’s EEG Motor Movement/Imagery Dataset, played in real time. They are rendered frame by frame from the plot surface CyberEther displays.
 
-**Traces:** C3, Cz and C4 play from 0 to 15 seconds with the Sleep display filter (0.3–35 Hz). Task periods are shaded by condition (T0 rest, T1 left-fist and T2 right-fist imagery) as they scroll past. The box in the whole-run spectrogram overview above follows the current window.
-
-
+**Traces:** C3, Cz and C4 play from 0 to 15 seconds with the Motor imagery display filter (8–30 Hz) at 100 µV per row, so the sensorimotor mu and beta rhythms fill each row without slow drift. Task periods are shaded by condition (T0 rest, T1 left-fist and T2 right-fist imagery) as they scroll past. The box in the whole-run spectrogram overview above follows the current window.
 
 https://github.com/user-attachments/assets/cca699db-8729-4517-9f72-999fa56dcb61
-
-
 
 **Spectral waterfall:** multitaper spectra for all 64 channels play with band guides above each column and task onsets as coloured lines. After 6 seconds the CP4 tile is clicked (outlined in white) and expands to a full-size waterfall with frequency and time axes, which keeps playing. Clicking it again returns to the grid.
 
