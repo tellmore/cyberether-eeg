@@ -155,6 +155,8 @@ int main(int argc, char **argv) {
         check(presetMontage("aasm", names) == "F3-TP10, C3-TP10, O1-TP10, LOc-TP10, ROc-TP10", "AASM uses M2 backups when M1 is absent: " + presetMontage("aasm", names));
         std::vector<std::string> physionet{"C3", "C4", "Cz", "F3", "F4", "O1", "O2", "T7", "T8", "T9", "T10", "Fz", "Pz", "FCz"};
         check(presetMontage("aasm", physionet) == "F4-T9, C4-T9, O2-T9", "AASM with T9/T10 mastoid stand-ins: " + presetMontage("aasm", physionet));
+        check(presetFilter("mi", Kind::EEG, {0, 0, 50}) == FilterSpec{8, 30, 50}, "motor-imagery preset keeps 8–30 Hz and the notch");
+        check(presetFilter("mi", Kind::Misc, {0, 0, 50}) == FilterSpec{}, "motor-imagery preset leaves misc rows raw");
         check(presetMontage("frontal", physionet) == "F3-avg, Fz-avg, F4-avg, FCz-avg, C3-avg, Cz-avg, C4-avg, Pz-avg", "frontal ERP preset");
         check(parseMontage(presetMontage("1020", physionet), physionet).size() == 11, "10-20 subset keeps the 11 available electrodes");
     }

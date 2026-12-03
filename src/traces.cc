@@ -213,7 +213,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             return std::string("no band filter");
         };
         auto custom = customFilter();
-        std::string text = filter == "sleep" ? "Sleep " : filter == "erp" ? "ERP " : "";
+        std::string text = filter == "sleep" ? "Sleep " : filter == "erp" ? "ERP " : filter == "mi" ? "Motor imagery " : "";
         text += band(EEG::presetFilter(filter, EEG::Kind::EEG, custom));
         if (filter == "sleep" && std::any_of(rows.begin(), rows.end(), [](auto &r) { return r.kind == EEG::Kind::EMG; })) {
             text += ", EMG " + band(EEG::presetFilter(filter, EEG::Kind::EMG, custom));

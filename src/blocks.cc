@@ -138,12 +138,14 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
         JST_CHECK(defineInterfaceConfig(
             "filter", "Display filter",
             "Zero-phase filtering of the traces only. Sleep uses 0.3–35 Hz for EEG/EOG and 10–100 Hz "
-            "for EMG. Readouts and the output tensor stay raw.",
+            "for EMG; Motor imagery keeps the 8–30 Hz mu and beta rhythms. Readouts and the output "
+            "tensor stay raw.",
             {{"type", "dropdown"},
              {"options", Parser::Sequence{
                              Parser::Map{{"label", "Raw"}, {"value", "raw"}},
                              Parser::Map{{"label", "Sleep (AASM)"}, {"value", "sleep"}},
                              Parser::Map{{"label", "ERP 0.1–30 Hz"}, {"value", "erp"}},
+                             Parser::Map{{"label", "Motor imagery 8–30 Hz"}, {"value", "mi"}},
                              Parser::Map{{"label", "Custom"}, {"value", "custom"}},
                          }}}));
         if (candidate()->filter == "custom") {
@@ -155,7 +157,7 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
                                             {{"type", "float"}, {"precision", 1}, {"unit", "Hz"}}));
         }
         return defineInterfaceConfig("notch", "Line-noise notch",
-                                     "Mains notch for filtered views (Sleep, ERP and Custom).",
+                                     "Mains notch for filtered views (Sleep, ERP, Motor imagery and Custom).",
                                      {{"type", "dropdown"},
                                       {"options", Parser::Sequence{
                                                       Parser::Map{{"label", "Off"}, {"value", "off"}},

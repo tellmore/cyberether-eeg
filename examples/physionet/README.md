@@ -8,12 +8,14 @@ On Apple Silicon with CyberEther 2.0.0, the EEG plugin bundle in this project, a
 
 ```sh
 uv run --script tools/physionet_demo.py
-./"Open EEG Viewer.command" recordings/physionet-eegmmidb-1.0.0/S001R04.vhdr
+./"Open EEG Viewer.command" --filter mi recordings/physionet-eegmmidb-1.0.0/S001R04.vhdr
 ```
 
 The script downloads the EDF from PhysioNet, checks its SHA-256, and converts it locally to the multiplexed float32 BrainVision layout the plugin reads. It standardizes electrode labels and checks channel order, calibrated samples, event labels, onsets and durations against the EDF. The source EDF and converted recording stay under the Git-ignored recordings directory.
 
-1. Leave the recording paused at 0 seconds with a 10-second window. In **EEG Trace View → Channels**, enter **C3,Cz,C4**.
+`--filter mi` opens the traces with the **Motor imagery 8–30 Hz** display filter, which keeps the mu and beta rhythms over sensorimotor cortex and removes slow drift. Choose another **Display filter** at any time; the waterfall and overview are unaffected.
+
+1. Leave the recording paused at 0 seconds with a 10-second window. In **EEG Trace View → Channels**, enter **C3,Cz,C4**. The filtered rhythms are small at the default 200 µV per row; set **Row span** to 100 for a closer look.
 2. Find **T2 at 4.200 seconds** (right-fist imagery cue), followed by **T0 at 8.300 seconds** (rest). Seek to 10 seconds to see **T1 at 12.500 seconds** (left-fist imagery cue).
 3. Switch on **Spectral waterfall** and **All-channel grid**. Click **C3** or **C4** to inspect that electrode, then click again to restore the grid. The horizontal axis shows 0–50 Hz. The cue labels describe the task timing; interpreting task-related spectral changes requires comparisons across trials.
 
