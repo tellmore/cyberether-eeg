@@ -35,7 +35,11 @@ These clips show subject 001, run 04 from PhysioNet’s EEG Motor Movement/Image
 
 **Traces:** C3, Cz and C4 play from 0 to 15 seconds with the Sleep display filter (0.3–35 Hz). Task periods are shaded by condition (T0 rest, T1 left-fist and T2 right-fist imagery) as they scroll past. The box in the whole-run spectrogram overview above follows the current window.
 
-https://github.com/user-attachments/assets/0e3c4b80-9e1f-4bea-8ac3-bee3f43686a2
+
+
+https://github.com/user-attachments/assets/cca699db-8729-4517-9f72-999fa56dcb61
+
+
 
 **Spectral waterfall:** multitaper spectra for all 64 channels play with band guides above each column and task onsets as coloured lines. After 6 seconds the CP4 tile is clicked (outlined in white) and expands to a full-size waterfall with frequency and time axes, which keeps playing. Clicking it again returns to the grid.
 
