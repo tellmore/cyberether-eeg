@@ -16,6 +16,21 @@ std::string trim(std::string s) {
     auto a = s.find_first_not_of(" \t\r\n");
     return a == s.npos ? "" : s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
 }
+// Byte-wise Latin-1 to UTF-8. Windows-1252 differs only in 0x80–0x9F (typographic punctuation),
+// which BrainVision fields rarely use; those bytes become the matching C1 code points.
+std::string latin1(const std::string &s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (c < 0x80) {
+            out += char(c);
+        } else {
+            out += char(0xC0 | (c >> 6));
+            out += char(0x80 | (c & 0x3F));
+        }
+    }
+    return out;
+}
 Sections parse(const std::filesystem::path &path) {
     std::ifstream in(path);
     if (!in) {
@@ -36,6 +51,19 @@ Sections parse(const std::filesystem::path &path) {
     }
     if (in.bad()) {
         throw std::runtime_error("Read error in " + path.string());
+    }
+    // BrainVision files declare Codepage=UTF-8 or ANSI (Windows-1252). Convert ANSI text to UTF-8 so
+    // channel names, units such as µV, and marker descriptions compare and display the same either way.
+    auto common = sections.find("Common Infos");
+    if (common != sections.end()) {
+        auto codepage = common->second.find("Codepage");
+        if (codepage != common->second.end() && codepage->second == "ANSI") {
+            Sections converted;
+            for (auto &[name, fields] : sections) {
+                for (auto &[key, value] : fields) converted[latin1(name)][latin1(key)] = latin1(value);
+            }
+            return converted;
+        }
     }
     return sections;
 }
@@ -131,14 +159,18 @@ Recording::Recording(const std::filesystem::path &selected) {
     }
     for (size_t i = 1; i <= count; ++i) {
         auto fields = split(field(sections["Channel Infos"], "Ch" + std::to_string(i)));
-        if (fields.size() < 4 || fields[0].empty()) {
+        if (fields[0].empty()) {
             throw std::runtime_error("Incomplete channel description.");
         }
-        double scale = number(fields[2]) * unitScale(fields[3]);
+        // Format: Name,Reference,Resolution,Unit. A blank or missing resolution means 1, and a
+        // blank or missing unit means µV.
+        const bool hasResolution = fields.size() > 2 && !fields[2].empty();
+        const bool hasUnit = fields.size() > 3 && !fields[3].empty();
+        double scale = (hasResolution ? number(fields[2]) : 1.0) * (hasUnit ? unitScale(fields[3]) : 1.0);
         if (scale <= 0 || !std::isfinite(scale)) {
             throw std::runtime_error("Invalid channel resolution.");
         }
-        channels.push_back({fields[0], fields[1], scale});
+        channels.push_back({fields[0], fields.size() > 1 ? fields[1] : "", scale});
     }
     auto dataPath = header.parent_path() / field(common, "DataFile");
     data.open(dataPath, std::ios::binary);
