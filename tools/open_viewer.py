@@ -30,13 +30,15 @@ if header is None and sys.platform == 'win32':
     header = Path(choice)
 if header is None:
     choices = [root / "recordings"] if (root / "recordings").is_dir() else []
+    # No 'of type' filter: it matches content types (UTIs), and .vhdr has no registered UTI, so
+    # macOS greys the headers out. The extension is checked after the choice instead.
     # Pass the directory as an argument so AppleScript need not interpret path text.
     chooser = '''on run argv
         try
             if (count of argv) > 0 then
-                set chosen to choose file with prompt "Open a BrainVision EEG header" of type {"vhdr"} default location (POSIX file (item 1 of argv))
+                set chosen to choose file with prompt "Open a BrainVision EEG header" default location (POSIX file (item 1 of argv))
             else
-                set chosen to choose file with prompt "Open a BrainVision EEG header" of type {"vhdr"}
+                set chosen to choose file with prompt "Open a BrainVision EEG header"
             end if
             return POSIX path of chosen
         on error number -128

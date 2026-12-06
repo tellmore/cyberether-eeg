@@ -13,7 +13,7 @@ This is an independent, third-party plugin for [CyberEther](https://github.com/l
 | macOS, Apple Silicon | `Open EEG Viewer.command` | `dist/CyberEtherEEG.cep` |
 | Windows x64 | `Open EEG Viewer.cmd` | `dist/CyberEtherEEG-windows-x86_64.cep` |
 
-**Build status:** both bundles are version **0.5.1**. The Mac bundle is tested against the installed macOS CyberEther 2.0.0 runtime. The Windows bundle is built with MSVC (Visual Studio 2026 Build Tools) and tested on Windows 11 x64 with an NVIDIA GPU: the DSP unit tests and all synthetic GPU integration checks pass, and the PhysioNet demo recording opens and closes cleanly in CyberEther 2.0.0. Intel Macs and Windows ARM64 are not covered by these bundles.
+**Build status:** both bundles are version **0.5.2**, which adds ANSI-encoded BrainVision files and default channel resolution/unit. The Mac bundle is tested against the installed macOS CyberEther 2.0.0 runtime. The Windows bundle is built with MSVC (Visual Studio 2026 Build Tools) and tested on Windows 11 x64 with an NVIDIA GPU: the DSP unit tests and all synthetic GPU integration checks pass, and the PhysioNet demo recording opens and closes cleanly in CyberEther 2.0.0. Intel Macs and Windows ARM64 are not covered by these bundles.
 
 ## Quick start
 
@@ -62,7 +62,7 @@ For persistent registration in CyberEther 2.0.0, open **Settings → Registry �
 
 ## Supported data
 
-The reader handles BrainVision recordings with text headers and markers with UTF-8 channel names, multiplexed little-endian IEEE float32 recordings, and channel resolutions in µV, mV, V or nV. PyCorder marker channel `-1` is accepted as an all-channel marker (the same scope as channel `0`). Negative positions and sizes remain invalid. Output is an F32 tensor shaped `[channel, sample]` with sample and channel axes. Tensor attributes carry sample rate, names, references, marker timing and channel scope, the current zero-based frame, and valid sample count. A partial final window is padded with NaNs and the viewer leaves the unused time blank. Playback stops advancing at the last full window. Seeking can start at any frame, including the final one.
+The reader handles BrainVision recordings with text headers and markers (UTF-8, or ANSI/Latin-1 converted to UTF-8 when the file declares `Codepage=ANSI`), multiplexed little-endian IEEE float32 recordings, and channel resolutions in µV, mV, V or nV (a blank resolution means 1 and a blank or missing unit means µV). PyCorder marker channel `-1` is accepted as an all-channel marker (the same scope as channel `0`). Negative positions and sizes remain invalid. Output is an F32 tensor shaped `[channel, sample]` with sample and channel axes. Tensor attributes carry sample rate, names, references, marker timing and channel scope, the current zero-based frame, and valid sample count. A partial final window is padded with NaNs and the viewer leaves the unused time blank. Playback stops advancing at the last full window. Seeking can start at any frame, including the final one.
 
 ## Build from source
 
