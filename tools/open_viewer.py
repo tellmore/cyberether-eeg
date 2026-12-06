@@ -30,13 +30,15 @@ if header is None and sys.platform == 'win32':
     header = Path(choice)
 if header is None:
     choices = [root / "recordings"] if (root / "recordings").is_dir() else []
+    # No 'of type' filter: it matches content types (UTIs), and .vhdr has no registered UTI, so
+    # macOS greys the headers out. The extension is checked after the choice instead.
     # Pass the directory as an argument so AppleScript need not interpret path text.
     chooser = '''on run argv
         try
             if (count of argv) > 0 then
-                set chosen to choose file with prompt "Open a BrainVision EEG header" of type {"vhdr"} default location (POSIX file (item 1 of argv))
+                set chosen to choose file with prompt "Open a BrainVision EEG header" default location (POSIX file (item 1 of argv))
             else
-                set chosen to choose file with prompt "Open a BrainVision EEG header" of type {"vhdr"}
+                set chosen to choose file with prompt "Open a BrainVision EEG header"
             end if
             return POSIX path of chosen
         on error number -128
@@ -82,8 +84,9 @@ if not graph.exists():
         pass
     finally:
         os.unlink(draft.name)
-def set_filter(text, value):
-    """Set the trace view's display filter in flowgraph YAML text, or return None."""
+def set_trace_option(text, key, value, replace=True):
+    """Set a trace view config key in flowgraph YAML text, or return None. With replace=False an
+    existing value is kept."""
     start = re.search(r"(?m)^(\s+)module: eeg_trace_view$", text)
     if not start:
         return None
@@ -92,20 +95,38 @@ def set_filter(text, value):
     end = re.compile(rf"(?m)^(?:\S|{indent[:-2]}- )").search(text, start.end())
     stop = end.start() if end else len(text)
     block = text[start.start():stop]
-    if re.search(rf"(?m)^{indent}  filter:", block):
-        block = re.sub(rf"(?m)^({indent}  filter:).*$", rf"\g<1> {value}", block, count=1)
+    if re.search(rf"(?m)^{indent}  {key}:", block):
+        if not replace:
+            return text
+        block = re.sub(rf"(?m)^({indent}  {key}:).*$", rf"\g<1> {value}", block, count=1)
     elif re.search(rf"(?m)^{indent}config:\n", block):
-        block = re.sub(rf"(?m)^{indent}config:\n", rf"\g<0>{indent}  filter: {value}\n", block, count=1)
+        block = re.sub(rf"(?m)^{indent}config:\n", rf"\g<0>{indent}  {key}: {value}\n", block, count=1)
     else:
-        block = re.sub(rf"(?m)^{indent}provider:.*\n", rf"\g<0>{indent}config:\n{indent}  filter: {value}\n",
+        block = re.sub(rf"(?m)^{indent}provider:.*\n", rf"\g<0>{indent}config:\n{indent}  {key}: {value}\n",
                        block, count=1)
         if "config:" not in block:
             return None
     return text[:start.start()] + block + text[stop:]
 
 
+# Flowgraphs saved before the recording overview existed have no `overview:` key, and the block
+# defaults to off. Turn it on once per flowgraph, as new flowgraphs from the template have it, and
+# record that so a later choice to turn it off (which CyberEther may save as a missing key) is kept.
+migrated_list = directory / ".overview-migrated"
+try:
+    migrated = set(migrated_list.read_text(encoding="utf-8").split("\n"))
+except FileNotFoundError:
+    migrated = set()
+if graph.name not in migrated:
+    original = graph.read_text(encoding="utf-8")
+    text = set_trace_option(original, "overview", "true", replace=False)
+    if text is not None and text != original:
+        graph.write_text(text, encoding="utf-8")
+    with migrated_list.open("a", encoding="utf-8") as listing:
+        listing.write(graph.name + "\n")
+
 if args.filter:
-    text = set_filter(graph.read_text(encoding="utf-8"), args.filter)
+    text = set_trace_option(graph.read_text(encoding="utf-8"), "filter", args.filter)
     if text is None:
         parser.error(f"Cannot set the display filter in {graph}.")
     graph.write_text(text, encoding="utf-8")

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(CyberEtherEEG VERSION 0.5.1 LANGUAGES CXX)
+project(CyberEtherEEG VERSION 0.5.2 LANGUAGES CXX)
 if(NOT WIN32)
   message(FATAL_ERROR "Use tools/build.py and Meson for macOS.")
 endif()
