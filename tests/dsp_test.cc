@@ -1,11 +1,13 @@
-// Platform-neutral unit tests for src/dsp.hh. Build with any C++20 compiler; no CyberEther needed.
+// Platform-neutral unit tests for src/dsp.hh and the BrainVision reader. Build with any C++20 compiler; no CyberEther needed.
 //   dsp_test            run built-in checks
 //   dsp_test dump DIR   also write reference vectors for tests/dsp_reference.py (SciPy comparison)
+#include "../src/brainvision.hh"
 #include "../src/dsp.hh"
 #include "../src/events.hh"
 #include "../src/montage.hh"
 #include "../src/spectral.hh"
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -18,6 +20,24 @@ void check(bool ok, const std::string &what) {
     failures += !ok;
 }
 bool near(double a, double b, double tol) { return std::abs(a - b) <= tol; }
+// Writes a two-channel, two-frame float32 BrainVision recording with the given header and marker
+// text (raw bytes, so ANSI files can be expressed) and returns its .vhdr path.
+std::filesystem::path recording(const std::string &name, const std::string &channels,
+                                const std::string &codepage, const std::string &markers) {
+    auto dir = std::filesystem::temp_directory_path() / "eeg-reader-test";
+    std::filesystem::create_directories(dir);
+    std::ofstream(dir / (name + ".vhdr"), std::ios::binary)
+        << "Brain Vision Data Exchange Header File Version 1.0\r\n[Common Infos]\r\nCodepage=" << codepage
+        << "\r\nDataFile=" << name << ".eeg\r\nMarkerFile=" << name << ".vmrk\r\nDataFormat=BINARY\r\n"
+        << "DataOrientation=MULTIPLEXED\r\nNumberOfChannels=2\r\nSamplingInterval=1000\r\n"
+        << "[Binary Infos]\r\nBinaryFormat=IEEE_FLOAT_32\r\n[Channel Infos]\r\n" << channels;
+    std::ofstream(dir / (name + ".vmrk"), std::ios::binary)
+        << "Brain Vision Data Exchange Marker File Version 1.0\r\n[Common Infos]\r\nCodepage=" << codepage
+        << "\r\nDataFile=" << name << ".eeg\r\n[Marker Infos]\r\n" << markers;
+    const float samples[] = {1, 2, 3, 4};
+    std::ofstream(dir / (name + ".eeg"), std::ios::binary).write(reinterpret_cast<const char *>(samples), sizeof samples);
+    return dir / (name + ".vhdr");
+}
 void write(const std::string &path, const std::vector<double> &v) {
     std::ofstream f(path);
     f.precision(17);
@@ -174,6 +194,34 @@ int main(int argc, char **argv) {
             for (auto &t : dpss(n, 2.0, 3)) flat.insert(flat.end(), t.begin(), t.end());
             write(dir + "/dpss" + std::to_string(n) + ".txt", flat);
         }
+    }
+    try {
+        // BrainVision reader: ANSI headers, optional resolution/unit, 1-based markers, escaped commas.
+        eeg::Recording ansi(recording("ansi", "Ch1=Fp1,,0.5,\xB5V\r\nCh2=O\xFC,,2,mV\r\n", "ANSI",
+                                      "Mk1=Stimulus,S\\1 1,2,1,0\r\n"));
+        check(ansi.channels[0].microvoltsPerUnit == 0.5 && ansi.channels[1].microvoltsPerUnit == 2000,
+              "ANSI header: \xC2\xB5V and mV resolutions");
+        check(ansi.channels[1].name == "O\xC3\xBC", "ANSI channel name converted to UTF-8");
+        check(ansi.markers.size() == 1 && ansi.markers[0].first == 1 && ansi.markers[0].description == "S, 1",
+              "marker position is 1-based and \\1 unescapes to a comma");
+        eeg::Recording defaults(recording("defaults", "Ch1=Cz\r\nCh2=Pz,,,\r\n", "UTF-8",
+                                          "Mk1=New Segment,,1,1,-1,20240102030405000000\r\n"));
+        std::vector<float> values(4);
+        defaults.read(0, 2, values.data());
+        check(defaults.channels[0].microvoltsPerUnit == 1 && defaults.channels[1].microvoltsPerUnit == 1 &&
+                  values[0] == 1 && values[2] == 2,
+              "blank or missing resolution and unit default to 1 \xC2\xB5V");
+        check(defaults.markers[0].channel == 0 && defaults.markers[0].date == "20240102030405000000",
+              "channel -1 means all channels; New Segment date kept");
+        bool rejected = false;
+        try {
+            eeg::Recording bad(recording("bad", "Ch1=Cz,,1,furlongs\r\nCh2=Pz\r\n", "UTF-8", ""));
+        } catch (const std::exception &) {
+            rejected = true;
+        }
+        check(rejected, "unknown unit is still rejected");
+    } catch (const std::exception &e) {
+        check(false, std::string("BrainVision reader: ") + e.what());
     }
     std::cout << (failures ? "FAILED: " + std::to_string(failures) + "\n" : std::string("PASS: dsp\n"));
     return failures ? 1 : 0;
