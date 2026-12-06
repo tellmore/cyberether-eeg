@@ -1,7 +1,9 @@
 #pragma once
-// Recording-event colouring and filtering. Platform-neutral; unit-tested in tests/dsp_test.cc.
+// Recording-event colouring and filtering, and sleep stages. Platform-neutral; unit-tested in tests/dsp_test.cc.
 #include "montage.hh"
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <map>
 #include <set>
@@ -55,6 +57,104 @@ inline std::vector<Color> markerColors(const std::vector<std::string> &types,
         colors.push_back(palette[it->second % palette.size()]);
     }
     return colors;
+}
+
+// Scored sleep stages, in hypnogram order from top to bottom. R&K stage 4 is merged into N3.
+enum class Stage { None = -1, W, R, N1, N2, N3, Unscored };
+constexpr int stageLevels = 5; // W, R, N1, N2, N3
+
+// Recognises stage markers such as "Sleep stage N2" (EDF+/HMC), "Sleep stage 4" and "Sleep stage ?"
+// (Sleep-EDF), "Stage 2", "Sleep_stage_R", or bare W, Wake, N1–N4, S1–S4, R or REM. Bare digits
+// need a stage prefix. The description is used, or the type when the description is empty.
+// Stimulus and Response markers are never stages.
+inline Stage sleepStage(const std::string &type, const std::string &description) {
+    if (type == "Stimulus" || type == "Response" || type == "New Segment") {
+        return Stage::None;
+    }
+    std::string t = lower(trim(description.empty() ? type : description));
+    bool prefixed = false;
+    for (const char *prefix : {"sleep stage", "sleep_stage_", "sleepstage", "stage"}) {
+        if (t.rfind(prefix, 0) == 0) {
+            t = trim(t.substr(std::string(prefix).size()));
+            prefixed = true;
+            break;
+        }
+    }
+    if (t == "w" || t == "wake") return Stage::W;
+    if (t == "r" || t == "rem") return Stage::R;
+    if (t == "n1" || t == "s1" || (prefixed && t == "1")) return Stage::N1;
+    if (t == "n2" || t == "s2" || (prefixed && t == "2")) return Stage::N2;
+    if (t == "n3" || t == "n4" || t == "s3" || t == "s4" || (prefixed && (t == "3" || t == "4"))) return Stage::N3;
+    if ((prefixed && (t == "?" || t == "unknown" || t == "unscored" || t == "mt" || t == "movement")) ||
+        t == "movement time" || t == "unscored") {
+        return Stage::Unscored;
+    }
+    return Stage::None;
+}
+inline const char *stageName(Stage s) {
+    switch (s) {
+    case Stage::W: return "W";
+    case Stage::R: return "R";
+    case Stage::N1: return "N1";
+    case Stage::N2: return "N2";
+    case Stage::N3: return "N3";
+    case Stage::Unscored: return "?";
+    default: return "";
+    }
+}
+// Fixed stage colours, used for the hypnogram and for stage spans in the traces.
+inline Color stageColor(Stage s) {
+    switch (s) {
+    case Stage::W: return {.98, .78, .30};
+    case Stage::R: return {.96, .40, .45};
+    case Stage::N1: return {.55, .88, .95};
+    case Stage::N2: return {.38, .62, 1.0};
+    case Stage::N3: return {.62, .48, .98};
+    default: return {.55, .58, .62};
+    }
+}
+
+struct StageSpan {
+    uint64_t start, length;
+    Stage stage;
+};
+// Hypnogram spans from stage markers (zero-based positions), sorted by onset and clipped to the
+// recording. A span ends at the next stage's onset at the latest; a point marker (size ≤ 1) lasts
+// until the next stage marker, or `epoch` frames if it is the last. Touching spans of the same
+// stage are merged.
+inline std::vector<StageSpan> stageSpans(const std::vector<Stage> &stages, const std::vector<uint64_t> &positions,
+                                         const std::vector<uint64_t> &lengths, uint64_t frames, uint64_t epoch) {
+    std::vector<StageSpan> marks;
+    for (size_t i = 0; i < stages.size(); ++i) {
+        if (stages[i] != Stage::None && positions[i] < frames) {
+            marks.push_back({positions[i], lengths[i], stages[i]});
+        }
+    }
+    std::stable_sort(marks.begin(), marks.end(), [](auto &a, auto &b) { return a.start < b.start; });
+    std::vector<StageSpan> spans;
+    for (size_t i = 0; i < marks.size(); ++i) {
+        const uint64_t next = i + 1 < marks.size() ? marks[i + 1].start : frames;
+        uint64_t end = marks[i].length <= 1 ? (i + 1 < marks.size() ? next : marks[i].start + epoch)
+                                            : marks[i].start + marks[i].length;
+        end = std::min({end, next, frames});
+        if (end <= marks[i].start) {
+            continue;
+        }
+        if (!spans.empty() && spans.back().stage == marks[i].stage &&
+            spans.back().start + spans.back().length == marks[i].start) {
+            spans.back().length = end - spans.back().start;
+        } else {
+            spans.push_back({marks[i].start, end - marks[i].start, marks[i].stage});
+        }
+    }
+    return spans;
+}
+// The stage scored at a frame, or None outside every span.
+inline Stage stageAt(const std::vector<StageSpan> &spans, uint64_t frame) {
+    auto it = std::upper_bound(spans.begin(), spans.end(), frame, [](uint64_t f, auto &s) { return f < s.start; });
+    if (it == spans.begin()) return Stage::None;
+    --it;
+    return frame < it->start + it->length ? it->stage : Stage::None;
 }
 
 // BrainVision marker dates are YYYYMMDDhhmmssuuuuuu (New Segment). Returns false if malformed.

@@ -42,6 +42,9 @@ constexpr double minWidth = 1180, minHeight = 520;
 constexpr U64 maxPixelWidth = 3840, maxPixelHeight = 2160;
 // Overview strip (traces display): whole recording, 0–25 Hz, between the header and event lanes.
 constexpr int stripTop = 38, stripBottom = 98, overviewShift = 66;
+// Hypnogram strip (traces display, recordings with stage markers): under the overview, or in its
+// place when the overview is off. Levels W, R, N1, N2, N3 from top to bottom.
+constexpr int hypnogramHeight = 64, hypnogramShift = 72;
 
 void line(EEG::Canvas* ctx, double x, double y, double x2, double y2) {
     ctx->moveTo(x, y);
@@ -83,6 +86,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     Tensor input;
     std::vector<std::string> names, eventNames, eventTypes, eventDescriptions;
     std::vector<EEG::Color> eventColors;
+    std::vector<EEG::Stage> eventStages;   // per marker; None for markers that are not stages
+    std::vector<EEG::StageSpan> stageSpans; // scored stages over the recording, for the hypnogram
     std::vector<bool> eventShown;
     std::string seekKey;
     std::optional<double> clockStart; // wall-clock seconds of day at recording frame 0
@@ -536,6 +541,15 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             // A preset with no channel list yet (e.g. a template) starts from its expansion.
             buildRows(montage != "custom" && EEG::trim(channels).empty() ? EEG::presetMontage(montage, names) : channels);
             eventColors = EEG::markerColors(eventTypes, eventDescriptions);
+            // Stage markers take fixed stage colours, so the epoch shading matches the hypnogram.
+            eventStages.clear();
+            for (size_t i = 0; i < positions.size(); ++i) {
+                eventStages.push_back(EEG::sleepStage(eventTypes[i], eventDescriptions[i]));
+                if (eventStages[i] != EEG::Stage::None) {
+                    eventColors[i] = EEG::stageColor(eventStages[i]);
+                }
+            }
+            stageSpans = EEG::stageSpans(eventStages, positions, lengths, frames, U64(std::llround(30 * rate)));
             filterEvents();
             attribute<U64>(input, "eegFirstFrame");
             attribute<U64>(input, "eegValidFrames");
@@ -600,6 +614,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         display = candidate()->display;
         maxHz = candidate()->maxHz;
         overview = candidate()->overview;
+        hypnogram = candidate()->hypnogram;
         estimator = candidate()->estimator;
         scale = candidate()->scale;
         bandGuides = candidate()->bandGuides;
@@ -719,7 +734,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 const double x = click->position.x * width, y = click->position.y * height;
                 if (display == "waterfall") {
                     clickWaterfall(x, y);
-                } else if (showOverview() && x >= left && x < right && y >= stripTop && y < stripBottom) {
+                } else if (overStrips(x, y)) {
                     // Centre the window on the clicked time (paging then snaps to its epoch).
                     const double t = (x - left) / (right - left) * double(frames) / rate;
                     requestSeek(t - double(input.shape()[1]) / rate / 2);
@@ -1075,6 +1090,19 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     }
 
     bool showOverview() const { return overview && display == "traces" && !sourcePath.empty(); }
+    static std::string stageText(EEG::Stage stage) {
+        if (stage == EEG::Stage::None) return "not scored";
+        if (stage == EEG::Stage::Unscored) return "unscored";
+        return std::string("Stage ") + EEG::stageName(stage);
+    }
+    bool showHypnogram() const { return hypnogram && display == "traces" && !stageSpans.empty(); }
+    int hypnogramTop() const { return showOverview() ? stripBottom + 8 : stripTop; }
+    // Whether a point lies on a whole-recording strip (overview or hypnogram), which seeks on click.
+    bool overStrips(double x, double y) const {
+        if (x < left || x >= right) return false;
+        return (showOverview() && y >= stripTop && y < stripBottom) ||
+               (showHypnogram() && y >= hypnogramTop() && y < hypnogramTop() + hypnogramHeight);
+    }
     // (Re)starts the background spectrogram when the rows it averages change.
     void ensureOverview() {
         if (!showOverview()) {
@@ -1181,6 +1209,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         // Event ticks along the bottom edge, then the current window as a box.
         for (size_t i = 0; i < positions.size(); ++i) {
             if (!eventApplies(i) || eventTypes[i] == "New Segment") continue;
+            if (showHypnogram() && eventStages[i] != EEG::Stage::None) continue; // shown in the hypnogram
             const auto &c = eventColors[i];
             ctx->fillColor(c.r, c.g, c.b, 1);
             ctx->fillRect(left + double(positions[i]) / frames * w, stripBottom - 5, 2, 5);
@@ -1208,6 +1237,65 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             const double t = (mouseX - left) / w * double(frames) / rate;
             ctx->fillColor(.85, .90, .92, 1);
             label(ctx, 430, 25, jst::fmt::format("Overview  {:.1f} s {}  ·  click to go there", t, clockAt(t * rate)));
+        }
+    }
+
+    // Stepped hypnogram over the whole recording: a bar per stage run at its level (R thicker), grey
+    // connectors between runs, unscored stretches shaded grey, and the current window as a box.
+    void drawHypnogram(U64 first, U64 stride) {
+        auto ctx = context.get();
+        const double y0 = hypnogramTop(), w = right - left;
+        auto levelY = [&](int level) { return y0 + 7 + level * 12.5; };
+        auto frameX = [&](double frame) { return left + frame / double(frames) * w; };
+        ctx->fillColor(.08, .12, .14, 1);
+        ctx->fillRect(left, y0, w, hypnogramHeight);
+        ctx->fillColor(.62, .68, .72, 1);
+        ctx->text(8, y0 + 18, "Stages", true);
+        for (int level = 0; level < EEG::stageLevels; ++level) {
+            const auto stage = EEG::Stage(level);
+            const auto c = EEG::stageColor(stage);
+            const std::string name = EEG::stageName(stage);
+            ctx->fillColor(c.r, c.g, c.b, 1);
+            ctx->text(left - 6 - ctx->textWidth(name, true), levelY(level) + 4.5, name, true);
+            ctx->fillColor(.20, .28, .31, .6);
+            ctx->fillRect(left, std::round(levelY(level)), w, 1);
+        }
+        std::optional<double> previous; // level y of the run before, if it touches this one
+        U64 previousEnd = 0;
+        for (const auto &span : stageSpans) {
+            const double x0 = frameX(double(span.start)), x1 = frameX(double(span.start + span.length));
+            if (span.stage == EEG::Stage::Unscored) {
+                ctx->fillColor(.55, .58, .62, .25);
+                ctx->fillRect(x0, y0, std::max(1.0, x1 - x0), hypnogramHeight);
+                previous.reset();
+                continue;
+            }
+            const double y = levelY(int(span.stage));
+            if (previous && previousEnd == span.start) {
+                ctx->fillColor(.62, .68, .72, .7);
+                ctx->fillRect(x0 - .5, std::min(*previous, y), 1, std::abs(*previous - y));
+            }
+            const auto c = EEG::stageColor(span.stage);
+            const double thick = span.stage == EEG::Stage::R ? 5 : 3;
+            ctx->fillColor(c.r, c.g, c.b, 1);
+            ctx->fillRect(x0, y - thick / 2, std::max(1.0, x1 - x0), thick);
+            previous = y;
+            previousEnd = span.start + span.length;
+        }
+        const double y1 = y0 + hypnogramHeight;
+        const double bx = frameX(double(first)), bw = std::max(3.0, double(stride) / frames * w);
+        ctx->fillColor(1, 1, 1, .9);
+        ctx->fillRect(bx, y0 - 2, bw, 2);
+        ctx->fillRect(bx, y1, bw, 2);
+        ctx->fillRect(bx, y0 - 2, 1.5, y1 - y0 + 4);
+        ctx->fillRect(bx + bw - 1.5, y0 - 2, 1.5, y1 - y0 + 4);
+        if (mouseX >= left && mouseX < right && mouseY >= y0 && mouseY < y1) {
+            const double frame = (mouseX - left) / w * double(frames);
+            const auto stage = EEG::stageAt(stageSpans, U64(frame));
+            ctx->fillColor(.85, .90, .92, 1);
+            label(ctx, 430, 25,
+                  jst::fmt::format("Hypnogram  {:.1f} s {}  ·  {}  ·  click to go there", frame / rate, clockAt(frame),
+                                   stageText(stage)));
         }
     }
 
@@ -1251,7 +1339,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         const auto stride = input.shape()[1];
         const U64 first = attribute<U64>(input, "eegFirstFrame");
         const U64 valid = std::min(stride, attribute<U64>(input, "eegValidFrames"));
-        top = showOverview() ? plotTop + overviewShift : plotTop;
+        top = plotTop + (showOverview() ? overviewShift : 0) + (showHypnogram() ? hypnogramShift : 0);
         const double rowHeight = double(bottom - top) / rows.size();
         const double duration = stride / rate;
         ctx->fillColor(0.055, 0.085, 0.105, 1);
@@ -1271,9 +1359,12 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
         const bool hovering = mouseX >= left && mouseX < right && mouseY >= top && mouseY < bottom &&
                               size_t((mouseX - left) * stride / (right - left)) < valid;
-        const bool overStrip = showOverview() && mouseX >= left && mouseX < right && mouseY >= stripTop && mouseY < stripBottom;
+        const bool overStrip = overStrips(mouseX, mouseY);
         if (showOverview()) {
             drawOverview(first, stride);
+        }
+        if (showHypnogram()) {
+            drawHypnogram(first, stride);
         }
         if (!hovering && !overStrip) {
             label(ctx, 430, 25,
@@ -1306,6 +1397,10 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             std::string info;
             if (optionalAttribute<bool>(input, "eegPaging").value_or(false) && first % stride == 0) {
                 info = jst::fmt::format("Epoch {} of {}", first / stride + 1, (frames + stride - 1) / stride);
+            }
+            if (const auto stage = EEG::stageAt(stageSpans, first + std::min(valid, stride) / 2);
+                stage != EEG::Stage::None) {
+                info += (info.empty() ? "" : "   ·   ") + stageText(stage);
             }
             if (clockStart) {
                 info += (info.empty() ? "" : "   ·   ") + clockAt(double(first)) + " – " + clockAt(double(first + stride));
