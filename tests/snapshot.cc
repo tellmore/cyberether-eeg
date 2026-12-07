@@ -17,6 +17,11 @@
 #include <iostream>
 #include <map>
 using namespace Jetstream;
+#ifdef _WIN32
+// Declared here rather than via <windows.h>, whose macros (ERROR, ...) clash with Jetstream headers.
+extern "C" __declspec(dllimport) void* __stdcall GetCurrentProcess();
+extern "C" __declspec(dllimport) int __stdcall TerminateProcess(void* process, unsigned int code);
+#endif
 static void ok(Result r, const std::string &what) {
     if (r != Result::SUCCESS && r != Result::RELOAD) throw std::runtime_error(what);
 }
@@ -113,6 +118,13 @@ int main(int argc, char **argv) try {
     ok(instance->stop(), "stop");
     ok(instance->destroy(), "destroy");
     std::cout << "PASS: snapshot\n";
+#ifdef _WIN32
+    // Same workaround as integration_smoke.cc: CyberEther 2.0.0's Vulkan teardown in jetstream.dll's
+    // DLL shutdown crashes with 0xC0000005, so end the process without running it.
+    std::cout.flush();
+    std::cerr.flush();
+    TerminateProcess(GetCurrentProcess(), 0);
+#endif
 } catch (const std::exception &e) {
     std::cerr << "FAIL: " << e.what() << '\n';
     return 1;
