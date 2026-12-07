@@ -77,6 +77,11 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
                 "Strip above the traces: 0–25 Hz spectrogram of the whole recording (4 s multitaper "
                 "windows, mean of up to six EEG rows), computed in the background. Click it to go there.",
                 {{"type", "bool"}}));
+            JST_CHECK(defineInterfaceConfig(
+                "hypnogram", "Hypnogram",
+                "Strip above the traces showing the scored sleep stages (W, R, N1, N2, N3) over the whole "
+                "recording, read from stage markers such as Sleep stage N2. Click it to go there.",
+                {{"type", "bool"}}));
         }
         if (candidate()->display == "waterfall") {
             JST_CHECK(defineInterfaceConfig("allChannels", "All-channel grid",

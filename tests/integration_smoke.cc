@@ -3,6 +3,7 @@
 #include <jetstream/plugin.hh>
 #include <jetstream/flowgraph_view.hh>
 #include <jetstream/module_surface.hh>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -14,6 +15,7 @@ using namespace Jetstream;
 extern "C" __declspec(dllimport) void* __stdcall GetCurrentProcess();
 extern "C" __declspec(dllimport) int __stdcall TerminateProcess(void* process, unsigned int code);
 #endif
+using EEG_RGB = std::array<int,3>;
 void require(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
 void ok(Result r, const char* message) { require(r == Result::SUCCESS || r == Result::RELOAD, message); }
 int main(int argc, char** argv) try {
@@ -195,6 +197,33 @@ int main(int argc, char** argv) try {
     surface->pushInputEvent(MouseEvent{.type=MouseEventType::Click,.button=MouseButton::Left,.position={(84+0.5f*1166)/1280.f,60/720.f}});
     for(int i=0;i<3;++i){ ok(instance->present(),"present click"); compute(); }
     require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==10000, "overview click centres the window");
+    // Hypnogram (staged copy: W 0-10 s, N3 10-20 s, R 20-30 s): strip at y 106..170 under the
+    // overview, levels W 113, R 125.5, N1 138, N2 150.5, N3 163; the plot starts at y=207.
+    {
+        std::string staged=argv[3];
+        staged.replace(staged.rfind("synthetic.vhdr"),14,"synthetic-staged.vhdr");
+        ok(graph->blockReconfigure("recording", {{"filepath",staged}}), "open staged recording");
+        compute();
+        ok(graph->blockReconfigure("recording", {{"startSeconds",F64{0}}}), "seek staged start");
+        compute();
+        tensor=state("recording").outputs.at("signal").tensor;
+        surface=state("traces").surfaces.at(0);
+        auto hyp=capture("-hypnogram");
+        auto near=[&](int x,int y,EEG_RGB c){ auto p=&hyp[(y*1280+x)*4];
+            return std::abs(p[0]-c[0])<30 && std::abs(p[1]-c[1])<30 && std::abs(p[2]-c[2])<30; };
+        require(near(278,113,{250,199,77}), "hypnogram: W at its level for 0-10 s");
+        require(near(667,163,{158,122,250}), "hypnogram: N3 at its level for 10-20 s");
+        require(near(1056,125,{245,102,115}), "hypnogram: R at its level for 20-30 s");
+        require(!near(278,163,{158,122,250}) && !near(667,113,{250,199,77}), "hypnogram: one level per epoch");
+        require(near(300,205,{213,170,66}), "plot moves below the hypnogram; W span bar in the stage colour");
+        surface->pushInputEvent(MouseEvent{.type=MouseEventType::Click,.button=MouseButton::Left,.position={(84+0.5f*1166)/1280.f,135/720.f}});
+        for(int i=0;i<3;++i){ ok(instance->present(),"present click"); compute(); }
+        require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==10000, "hypnogram click centres the window");
+        ok(graph->blockReconfigure("traces", {{"hypnogram",false}}), "hypnogram off");
+        hyp=capture("-hypnogram-off");
+        require(!near(667,163,{158,122,250}), "hypnogram off hides the strip");
+        ok(graph->blockReconfigure("traces", {{"hypnogram",true}}), "hypnogram on");
+    }
     // A 2x (Retina/HiDPI) node of 1280 x 720 points: the surface follows the framebuffer size and
     // the layout is unchanged in points, so every coordinate doubles in pixels.
     SurfaceEvent resize;
@@ -219,7 +248,7 @@ int main(int argc, char** argv) try {
     require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==10000, "resized overview click centres the window");
     ok(instance->stop(), "stop");
     ok(instance->destroy(), "destroy");
-    std::cout << "PASS: plugin, calibration, traces, event timing, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
+    std::cout << "PASS: plugin, calibration, traces, event timing, hypnogram, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
 #ifdef _WIN32
     // CyberEther 2.0.0 destroys its Vulkan backend in jetstream.dll's DLL shutdown, after the NVIDIA
     // driver has detached, and crashes with 0xC0000005. Everything above has already been torn down

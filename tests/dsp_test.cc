@@ -157,6 +157,37 @@ int main(int argc, char **argv) {
               "malformed dates rejected");
     }
 
+    std::cout << "Sleep stages\n";
+    {
+        check(sleepStage("Comment", "Sleep stage W") == Stage::W && sleepStage("Comment", "Sleep stage N2") == Stage::N2 &&
+                  sleepStage("Comment", "Sleep stage R") == Stage::R && sleepStage("Comment", "sleep stage n3") == Stage::N3,
+              "EDF+/HMC stage labels");
+        check(sleepStage("Comment", "Sleep stage 4") == Stage::N3 && sleepStage("Comment", "Sleep stage 1") == Stage::N1 &&
+                  sleepStage("Comment", "Sleep stage ?") == Stage::Unscored && sleepStage("Comment", "Movement time") == Stage::Unscored,
+              "Sleep-EDF R&K labels, stage 4 merged into N3");
+        check(sleepStage("Comment", "Stage 2") == Stage::N2 && sleepStage("Comment", "Sleep_stage_R") == Stage::R &&
+                  sleepStage("Comment", "REM") == Stage::R && sleepStage("Comment", " Wake ") == Stage::W &&
+                  sleepStage("Sleep stage N1", "") == Stage::N1,
+              "prefixes, bare names and stage in the type");
+        check(sleepStage("Comment", "2") == Stage::None && sleepStage("Stimulus", "W") == Stage::None &&
+                  sleepStage("Comment", "T1") == Stage::None && sleepStage("Comment", "Lights off") == Stage::None &&
+                  sleepStage("New Segment", "") == Stage::None,
+              "bare digits, stimuli and other comments are not stages");
+        // 30-frame epochs: W W (touching, merged), N2 point marker (lasts to next), R overlapping the
+        // next (clipped), a non-stage marker, and a last point marker clipped to the recording.
+        std::vector<Stage> stages{Stage::W, Stage::W, Stage::N2, Stage::R, Stage::None, Stage::N3};
+        std::vector<uint64_t> positions{0, 30, 60, 90, 100, 110}, lengths{30, 30, 1, 40, 0, 1};
+        auto spans = stageSpans(stages, positions, lengths, 125, 30);
+        check(spans.size() == 4 && spans[0].start == 0 && spans[0].length == 60 && spans[0].stage == Stage::W &&
+                  spans[1].start == 60 && spans[1].length == 30 && spans[2].start == 90 && spans[2].length == 20 &&
+                  spans[3].start == 110 && spans[3].length == 15 && spans[3].stage == Stage::N3,
+              "stage spans merge, extend point markers and clip");
+        check(stageAt(spans, 0) == Stage::W && stageAt(spans, 59) == Stage::W && stageAt(spans, 60) == Stage::N2 &&
+                  stageAt(spans, 109) == Stage::R && stageAt(spans, 124) == Stage::N3 && stageAt(spans, 125) == Stage::None &&
+                  stageAt(stageSpans({Stage::N2}, {50}, {30}, 125, 30), 10) == Stage::None,
+              "stage lookup by frame");
+    }
+
     std::cout << "Montage\n";
     {
         std::vector<std::string> names{"Fp1", "Fz", "F3", "C3", "O1", "Cz", "C4", "O2", "F4", "TP10", "LOc", "ROc", "Aux1", "EEG Fpz-Cz"};

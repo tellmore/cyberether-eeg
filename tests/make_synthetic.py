@@ -1,4 +1,5 @@
-"""Create a 30 second, 4 channel BrainVision fixture with known tones and an event."""
+"""Create a 30 second, 4 channel BrainVision fixture with known tones and an event, plus a copy
+whose markers score the three 10 s thirds as sleep stages W, N3 and R."""
 from pathlib import Path
 import math
 import struct
@@ -26,6 +27,16 @@ Ch4=O1,,1,µV
 DataFile=synthetic.eeg
 [Marker Infos]
 Mk1=Stimulus,Test event,2001,1,-1
+''',encoding='utf-8')
+header=(dest/'synthetic.vhdr').read_text(encoding='utf-8')
+(dest/'synthetic-staged.vhdr').write_text(header.replace('MarkerFile=synthetic.vmrk','MarkerFile=synthetic-staged.vmrk'),encoding='utf-8')
+(dest/'synthetic-staged.vmrk').write_text('''Brain Vision Data Exchange Marker File, Version 1.0
+[Common Infos]
+DataFile=synthetic.eeg
+[Marker Infos]
+Mk1=Comment,Sleep stage W,1,10000,0
+Mk2=Comment,Sleep stage N3,10001,10000,0
+Mk3=Comment,Sleep stage R,20001,10000,0
 ''',encoding='utf-8')
 with (dest/'synthetic.eeg').open('wb') as f:
     for i in range(30000):
