@@ -1214,12 +1214,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             ctx->fillColor(c.r, c.g, c.b, 1);
             ctx->fillRect(left + double(positions[i]) / frames * w, stripBottom - 5, 2, 5);
         }
-        const double bx = left + double(first) / frames * w, bw = std::max(3.0, double(stride) / frames * w);
-        ctx->fillColor(1, 1, 1, .9);
-        ctx->fillRect(bx, stripTop - 2, bw, 2);
-        ctx->fillRect(bx, stripBottom, bw, 2);
-        ctx->fillRect(bx, stripTop - 2, 1.5, stripBottom - stripTop + 4);
-        ctx->fillRect(bx + bw - 1.5, stripTop - 2, 1.5, stripBottom - stripTop + 4);
+        drawWindowBox(first, stride, stripTop, stripBottom);
         std::string status;
         if (auto error = overviewJob->error(); !error.empty()) {
             status = "Overview unavailable: " + error;
@@ -1240,6 +1235,26 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
     }
 
+    // The current window on a whole-recording strip spanning y0..y1: a white box, or for a window
+    // too narrow to box (e.g. 30 s of an 8 h night) a faint line with caps, so the strip stays visible.
+    void drawWindowBox(U64 first, U64 stride, double y0, double y1) {
+        auto ctx = context.get();
+        const double w = right - left, bx = left + double(first) / frames * w, bw = double(stride) / frames * w;
+        if (bw >= 6) {
+            ctx->fillColor(1, 1, 1, .9);
+            ctx->fillRect(bx, y0 - 2, bw, 2);
+            ctx->fillRect(bx, y1, bw, 2);
+            ctx->fillRect(bx, y0 - 2, 1.5, y1 - y0 + 4);
+            ctx->fillRect(bx + bw - 1.5, y0 - 2, 1.5, y1 - y0 + 4);
+            return;
+        }
+        const double cx = bx + bw / 2;
+        ctx->fillColor(1, 1, 1, .45);
+        ctx->fillRect(cx - .5, y0, 1, y1 - y0);
+        ctx->fillColor(1, 1, 1, .95);
+        ctx->fillRect(cx - 4, y0 - 3, 8, 3);
+        ctx->fillRect(cx - 4, y1, 8, 3);
+    }
     // Stepped hypnogram over the whole recording: a bar per stage run at its level (R thicker), grey
     // connectors between runs, unscored stretches shaded grey, and the current window as a box.
     void drawHypnogram(U64 first, U64 stride) {
@@ -1283,12 +1298,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             previousEnd = span.start + span.length;
         }
         const double y1 = y0 + hypnogramHeight;
-        const double bx = frameX(double(first)), bw = std::max(3.0, double(stride) / frames * w);
-        ctx->fillColor(1, 1, 1, .9);
-        ctx->fillRect(bx, y0 - 2, bw, 2);
-        ctx->fillRect(bx, y1, bw, 2);
-        ctx->fillRect(bx, y0 - 2, 1.5, y1 - y0 + 4);
-        ctx->fillRect(bx + bw - 1.5, y0 - 2, 1.5, y1 - y0 + 4);
+        drawWindowBox(first, stride, y0, y1);
         if (mouseX >= left && mouseX < right && mouseY >= y0 && mouseY < y1) {
             const double frame = (mouseX - left) / w * double(frames);
             const auto stage = EEG::stageAt(stageSpans, U64(frame));
