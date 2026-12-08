@@ -1,6 +1,5 @@
 
 
-https://github.com/user-attachments/assets/e2638899-5832-4122-8701-6193e58c46e5
 
 # CyberEther EEG Viewer
 
