@@ -13,7 +13,7 @@ This is an independent, third-party plugin for [CyberEther](https://github.com/l
 | macOS, Apple Silicon | `Open EEG Viewer.command` | `dist/CyberEtherEEG.cep` |
 | Windows x64 | `Open EEG Viewer.cmd` | `dist/CyberEtherEEG-windows-x86_64.cep` |
 
-**Build status:** both bundles are version **0.5.2**, which adds ANSI-encoded BrainVision files and default channel resolution/unit. The Mac bundle is tested against the installed macOS CyberEther 2.0.0 runtime. The Windows bundle is built with MSVC (Visual Studio 2026 Build Tools) and tested on Windows 11 x64 with an NVIDIA GPU: the DSP unit tests and all synthetic GPU integration checks pass, and the PhysioNet demo recording opens and closes cleanly in CyberEther 2.0.0. Intel Macs and Windows ARM64 are not covered by these bundles.
+**Build status:** both bundles are version **0.6.0**, which adds the hypnogram strip for recordings with scored sleep stages and the HMC sleep demo. The Mac bundle is tested against the installed macOS CyberEther 2.0.0 runtime. The Windows bundle is built with MSVC (Visual Studio 2026 Build Tools) and tested on Windows 11 x64 with an NVIDIA GPU: the DSP unit tests and all synthetic GPU integration checks pass, and the PhysioNet demo recording opens and closes cleanly in CyberEther 2.0.0. Intel Macs and Windows ARM64 are not covered by these bundles.
 
 ## Quick start
 
