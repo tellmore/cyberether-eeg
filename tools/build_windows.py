@@ -72,7 +72,7 @@ def main():
         shutil.copy2(dll, runtime_copy)
     bundle = root / 'dist/CyberEtherEEG-windows-x86_64.cep'
     run(sys.executable, source / 'examples/plugins/blueprint/tools/bundler.py',
-        '--output', bundle, '--id', 'eeg', '--title', 'BrainVision EEG Viewer', '--version', '0.5.2',
+        '--output', bundle, '--id', 'eeg', '--title', 'BrainVision EEG Viewer', '--version', '0.6.0',
         '--cyberether', '2.0.0', '--build', 'windows-x86_64',
         '--library', build / 'cmake/Release/cyberether_eeg.dll', '--example', root / 'examples/eeg-viewer.yml')
     print(bundle)

@@ -2,6 +2,7 @@
 //   snapshot bundle.cep viewer.yml recording.vhdr out-prefix [step ...]
 // Each step is `block.key=value` (applied in order) or `@name` (capture to out-prefix-name.ppm),
 // `wait:ms` (keep presenting while background work runs), `click:x,y` (normalized surface click),
+// `move:x,y` (normalized pointer position, for hover readouts),
 // `key:Name` (Left, Right, PageUp, PageDown, N, P, Home, End) or `size:W,H,SCALE` (resize the view
 // to W x H framebuffer pixels at SCALE pixels per point, as CyberEther does for a node or window).
 // Values `true`/`false` become booleans, numbers become F64 and anything else a string;
@@ -74,6 +75,14 @@ int main(int argc, char **argv) try {
             float x = std::stof(step.substr(6, comma - 6)), y = std::stof(step.substr(comma + 1));
             block("traces").surfaces.at(0)->pushInputEvent(
                 MouseEvent{.type = MouseEventType::Click, .button = MouseButton::Left, .position = {x, y}});
+            settle();
+            continue;
+        }
+        if (step.starts_with("move:")) {
+            auto comma = step.find(',');
+            float x = std::stof(step.substr(5, comma - 5)), y = std::stof(step.substr(comma + 1));
+            block("traces").surfaces.at(0)->pushInputEvent(
+                MouseEvent{.type = MouseEventType::Move, .button = MouseButton::Left, .position = {x, y}});
             settle();
             continue;
         }
