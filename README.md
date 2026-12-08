@@ -1,3 +1,7 @@
+
+
+https://github.com/user-attachments/assets/e2638899-5832-4122-8701-6193e58c46e5
+
 # CyberEther EEG Viewer
 
 Browse BrainVision EEG recordings in **CyberEther 2.0.0** on **macOS (Apple Silicon)** and **Windows x64**. View filtered or raw traces with sleep and ERP montages, coloured recording events, per-channel multitaper waterfalls, power spectra, a whole-recording spectrogram overview and a hypnogram of scored sleep stages from one shared source tree.
@@ -46,7 +50,11 @@ https://github.com/user-attachments/assets/5e077b25-8aa6-4004-8239-32b6a419dddb
 
 **Hypnogram:** subject SN001 of the HMC Sleep Staging database, a 7-hour night, in 30 s pages with the Sleep display filter at 100 µV per row. The Stages strip under the overview steps through the scored stages; the pointer sweeps along it while the readout gives the time, clock time and stage. Clicking an early deep-sleep block moves the window to an N3 epoch dominated by slow waves, and the arrow key pages on through N2 and back into N3. Clicks then go to a REM period, with rapid eye movements on E1/E2, and to a long awakening in the middle of the night. Each epoch is shaded in its stage colour, and the line under the plot names the stage.
 
-<!-- Hypnogram clip: drag SN001-hypnogram.mp4 here in the GitHub editor. -->
+
+
+https://github.com/user-attachments/assets/438f2941-7475-4035-a10b-27c0f5183e6e
+
+
 
 The motor-imagery recording is from Schalk (2009), EEG Motor Movement/Imagery Dataset, version 1.0.0, PhysioNet. [Dataset DOI and license](https://doi.org/10.13026/C28G6P) · The sleep recording is from Alvarez-Estevez and Rijsman (2022), Haaglanden Medisch Centrum sleep staging database, version 1.1, PhysioNet, under CC BY 4.0. [Dataset DOI and license](https://doi.org/10.13026/t79q-fr32)
 
