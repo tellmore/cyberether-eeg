@@ -35,6 +35,8 @@ Two demos download public PhysioNet recordings, prepare them for CyberEther, and
 - The [motor-imagery demo](examples/physionet/README.md) uses one 64-channel run and shows event markers and the waterfall display.
 - The [sleep demo](examples/hmc-sleep/README.md) uses one scored overnight polysomnogram and shows the hypnogram, stage shading and 30 s paging.
 
+For sleep spindles, `tools/dreams_spindles_demo.py` converts the [DREAMS Sleep Spindles Database](https://zenodo.org/records/2650142) (University of Mons TCTS Lab and ULB CHU de Charleroi Sleep Laboratory, CC BY-NC-ND 3.0). The database is not downloaded by the script: get it from Zenodo, unpack `DatabaseSpindles.rar`, and run `uv run --script tools/dreams_spindles_demo.py PATH/TO/DREAMS`. It writes the eight 30-minute excerpts to `recordings/dreams-spindles/` with the central EEG, FP1, O1, both EOG channels and chin EMG. The R&K stages (5 s epochs) become stage markers, and each spindle scored by expert 1 (all excerpts), expert 2 (excerpts 1–6) or the authors' automatic detector becomes a span marker named `Spindle E1`, `Spindle E2` or `Spindle auto`, so the Events filter can step through one scorer's spindles. The licence does not allow redistributing the converted files.
+
 ## Viewer videos
 
 The first two clips show subject 001, run 04 from PhysioNet’s EEG Motor Movement/Imagery Dataset, played in real time; the third tours a scored night. They are rendered frame by frame from the plot surface CyberEther displays.
