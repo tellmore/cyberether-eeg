@@ -1,7 +1,9 @@
 """Create a 30 second, 4 channel BrainVision fixture with known tones and an event, plus a copy
-whose markers score the three 10 s thirds as sleep stages W, N3 and R."""
+whose markers score the three 10 s thirds as sleep stages W, N3 and R, and a 60 s, 250 Hz Cz
+recording with sleep spindles (13 Hz, 1.2 s) planted at 12.3, 25.1, 38.4 and 51.0 s."""
 from pathlib import Path
 import math
+import random
 import struct
 import sys
 dest=Path(sys.argv[1]); dest.mkdir(parents=True,exist_ok=True)
@@ -41,4 +43,35 @@ Mk3=Comment,Sleep stage R,20001,10000,0
 with (dest/'synthetic.eeg').open('wb') as f:
     for i in range(30000):
         f.write(struct.pack('<4f',*(100*math.sin(2*math.pi*hz*i/1000) for hz in (10,15,20,5))))
+# Spindle fixture: noise (SD 8 uV, fixed seed), a 1 Hz delta wave (30 uV) and 30 uV spindles with
+# 0.3 s cosine tapers. The plugin's detector finds exactly these four.
+(dest/'synthetic-spindles.vhdr').write_text('''Brain Vision Data Exchange Header File Version 1.0
+[Common Infos]
+Codepage=UTF-8
+DataFile=synthetic-spindles.eeg
+MarkerFile=synthetic-spindles.vmrk
+DataFormat=BINARY
+DataOrientation=MULTIPLEXED
+NumberOfChannels=1
+SamplingInterval=4000
+[Binary Infos]
+BinaryFormat=IEEE_FLOAT_32
+[Channel Infos]
+Ch1=Cz,,1,µV
+''',encoding='utf-8')
+(dest/'synthetic-spindles.vmrk').write_text('''Brain Vision Data Exchange Marker File, Version 1.0
+[Common Infos]
+DataFile=synthetic-spindles.eeg
+[Marker Infos]
+''',encoding='utf-8')
+rng=random.Random(7)
+with (dest/'synthetic-spindles.eeg').open('wb') as f:
+    for i in range(60*250):
+        t=i/250
+        v=rng.gauss(0,8)+30*math.sin(2*math.pi*t)
+        for onset in (12.3,25.1,38.4,51.0):
+            if onset<=t<onset+1.2:
+                edge=min(t-onset,onset+1.2-t)/1.2
+                v+=30*(.5-.5*math.cos(4*math.pi*edge) if edge<.25 else 1)*math.sin(2*math.pi*13*t)
+        f.write(struct.pack('<f',v))
 print(dest/'synthetic.vhdr')

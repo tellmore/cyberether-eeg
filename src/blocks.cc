@@ -82,6 +82,12 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
                 "Strip above the traces showing the scored sleep stages (W, R, N1, N2, N3) over the whole "
                 "recording, read from stage markers such as Sleep stage N2. Click it to go there.",
                 {{"type", "bool"}}));
+            JST_CHECK(defineInterfaceConfig(
+                "spindles", "Spindle candidates",
+                "Mark sleep spindle candidates on EEG rows (YASA-style detector: relative sigma power, "
+                "correlation and RMS in 12–15 Hz). The whole recording is searched in the background, only "
+                "N1–N3 when it has stage markers. Candidates are not expert-scored spindles.",
+                {{"type", "bool"}}));
         }
         if (candidate()->display == "waterfall") {
             JST_CHECK(defineInterfaceConfig("allChannels", "All-channel grid",
