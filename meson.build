@@ -8,4 +8,5 @@ executable('recording_smoke', 'tests/recording_smoke.cc', dependencies: [jetstre
 executable('integration_smoke', 'tests/integration_smoke.cc', dependencies: [jetstream, apple])
 executable('snapshot', 'tests/snapshot.cc', dependencies: [jetstream, apple])
 executable('dsp_test', ['tests/dsp_test.cc', 'src/brainvision.cc'], dependencies: apple)
+executable('spindle_detect', ['tests/spindle_detect.cc', 'src/brainvision.cc'], dependencies: apple)
 executable('dsp_test_portable', ['tests/dsp_test.cc', 'src/brainvision.cc'], cpp_args: '-DEEG_PORTABLE_FFT')
