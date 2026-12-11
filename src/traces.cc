@@ -19,6 +19,7 @@
 #include "montage.hh"
 #include "overview.hh"
 #include "spectral.hh"
+#include "spindles.hh"
 #include <bit>
 #include <array>
 #include <map>
@@ -100,6 +101,11 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     int overviewImageWidth = 0, overviewImageHeight = 0; // device pixels
     std::string overviewImageScale;
     const EEG::Overview *overviewImageJob = nullptr;
+    std::unique_ptr<EEG::SpindleJob> spindleJob;   // spindle candidates over the whole recording
+    std::string spindleKey;
+    std::vector<EEG::SpindleCandidate> spindleFound; // copied once the job finishes
+    bool spindleCollected = false;
+    int spindlePercent = -1;                        // progress last drawn
     std::vector<U64> positions, lengths, eventChannels;
     std::vector<size_t> selected, averaged; // channels read by rows; channels in the common average
     // The view is laid out in points (width x height) and drawn at pixelScale device pixels per
@@ -615,6 +621,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         maxHz = candidate()->maxHz;
         overview = candidate()->overview;
         hypnogram = candidate()->hypnogram;
+        spindles = candidate()->spindles;
         estimator = candidate()->estimator;
         scale = candidate()->scale;
         bandGuides = candidate()->bandGuides;
@@ -685,6 +692,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     }
     Result destroy() override {
         overviewJob.reset(); // stops and joins the worker
+        spindleJob.reset();
         if (render()) {
             if (renderSurface) JST_CHECK(render()->unbind(renderSurface));
             if (imageComponent) JST_CHECK(render()->unbind(imageComponent));
@@ -748,6 +756,10 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
         if (showOverview() && overviewJob && overviewJob->done() != overviewImageDone) {
             redraw = true; // new overview columns arrived
+        }
+        if (showSpindles() && spindleJob && !spindleCollected &&
+            (spindleJob->finished() || int(100 * spindleJob->progress()) != spindlePercent)) {
+            redraw = true; // spindle search progressed or finished
         }
         if (!redraw) {
             return Result::SUCCESS;
@@ -1090,6 +1102,70 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     }
 
     bool showOverview() const { return overview && display == "traces" && !sourcePath.empty(); }
+    bool showSpindles() const { return spindles && display == "traces" && !sourcePath.empty(); }
+    static constexpr EEG::Color spindleColor{1.0, .58, .20};
+    // (Re)starts the spindle search when the EEG rows change, and collects its result once finished.
+    void ensureSpindles() {
+        if (!showSpindles()) {
+            return;
+        }
+        std::vector<EEG::SpindleRow> chosen;
+        std::string key = jst::fmt::format("stages {};", stageSpans.size());
+        for (size_t r = 0; r < rows.size() && chosen.size() < 8; ++r) {
+            if (rows[r].kind != EEG::Kind::EEG) continue;
+            chosen.push_back({r, rows[r]});
+            key += jst::fmt::format("{}={}{};", r, rows[r].label, rows[r].minusAverage ? "~avg" : "");
+            for (auto [c, w] : rows[r].terms) key += jst::fmt::format("{}:{};", c, w);
+        }
+        if (key != spindleKey || !spindleJob) {
+            spindleJob.reset();
+            spindleFound.clear();
+            spindleCollected = false;
+            spindlePercent = -1;
+            spindleKey = key;
+            if (!chosen.empty()) {
+                spindleJob = std::make_unique<EEG::SpindleJob>(sourcePath, chosen, averaged, stageSpans);
+            }
+        }
+        if (spindleJob && !spindleCollected && spindleJob->finished()) {
+            spindleFound = spindleJob->results();
+            spindleCollected = true;
+        }
+    }
+    // Candidates as shaded spans on their own row, with a bar along the row's lower edge.
+    void drawSpindles(U64 first, U64 valid, U64 stride, double rowHeight) {
+        auto ctx = context.get();
+        const auto &c = spindleColor;
+        for (const auto &sp : spindleFound) {
+            if (sp.display >= rows.size() || sp.first >= first + valid || sp.first + sp.length <= first) continue;
+            const double x0 = left + double(std::max(first, sp.first) - first) * (right - left) / stride;
+            const double x1 = left + double(std::min(first + valid, sp.first + sp.length) - first) * (right - left) / stride;
+            const double y0 = top + sp.display * rowHeight;
+            ctx->fillColor(c.r, c.g, c.b, .16);
+            ctx->fillRect(x0, y0, x1 - x0, rowHeight);
+            ctx->fillColor(c.r, c.g, c.b, .9);
+            ctx->fillRect(x0, y0 + rowHeight - 4, x1 - x0, 3);
+            if (sp.first >= first) ctx->fillRect(x0, y0 + 2, 1, rowHeight - 3);
+            if (sp.first + sp.length <= first + valid) ctx->fillRect(x1 - 1, y0 + 2, 1, rowHeight - 3);
+        }
+    }
+    const EEG::SpindleCandidate *spindleAt(size_t row, U64 frame) const {
+        for (const auto &sp : spindleFound) {
+            if (sp.display == row && frame >= sp.first && frame < sp.first + sp.length) return &sp;
+        }
+        return nullptr;
+    }
+    // "Spindles: searching 40%", or the count in the window and in the recording.
+    std::string spindleStatus(U64 first, U64 valid) const {
+        if (!showSpindles()) return "";
+        if (!spindleJob) return "Spindles: no EEG rows";
+        if (!spindleCollected) return jst::fmt::format("Spindles: searching {}%", int(100 * spindleJob->progress()));
+        if (auto error = spindleJob->error(); !error.empty()) return "Spindles unavailable: " + error;
+        size_t inWindow = 0;
+        for (const auto &sp : spindleFound) inWindow += sp.first < first + valid && sp.first + sp.length > first;
+        return jst::fmt::format("Spindles: {} here, {} in recording{}", inWindow, spindleFound.size(),
+                                spindleJob->staged() ? " (N1–N3)" : "");
+    }
     static std::string stageText(EEG::Stage stage) {
         if (stage == EEG::Stage::None) return "not scored";
         if (stage == EEG::Stage::Unscored) return "unscored";
@@ -1403,6 +1479,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
         ctx->stroke();
         label(ctx, left, bottom + 52, "Recording time (s)");
+        ensureSpindles();
         {
             std::string info;
             if (optionalAttribute<bool>(input, "eegPaging").value_or(false) && first % stride == 0) {
@@ -1415,12 +1492,19 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             if (clockStart) {
                 info += (info.empty() ? "" : "   ·   ") + clockAt(double(first)) + " – " + clockAt(double(first + stride));
             }
+            if (auto status = spindleStatus(first, valid); !status.empty()) {
+                info += (info.empty() ? "" : "   ·   ") + status;
+            }
             ctx->fillColor(.62, .68, .72, 1);
             label(ctx, left + 220, bottom + 52, info);
             ink();
         }
         prepareRows(first, valid, stride);
         drawEventSpans(first, valid, stride);
+        if (showSpindles()) {
+            if (spindleJob) spindlePercent = int(100 * spindleJob->progress());
+            drawSpindles(first, valid, stride, rowHeight);
+        }
         for (size_t i = 0; i < rows.size(); ++i) {
             const auto *data = shown[i].data();
             double baseline = top + (i + .5) * rowHeight, offset = 0;
@@ -1515,12 +1599,21 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 line(ctx, mouseX, top, mouseX, bottom);
                 ctx->stroke();
                 ink();
-                label(ctx, 430, 25,
-                      rowFilters[r].active()
-                          ? jst::fmt::format("{}  {:.3f} s {} {:.2f} µV  (filt {:.2f})", rows[r].label,
-                                             (first + j) / rate, clockAt(double(first + j)), raw[r][j], shown[r][j])
-                          : jst::fmt::format("{}  {:.3f} s {} {:.2f} µV", rows[r].label, (first + j) / rate,
-                                             clockAt(double(first + j)), raw[r][j]));
+                if (const auto *sp = showSpindles() ? spindleAt(r, first + j) : nullptr) {
+                    const auto &c = spindleColor;
+                    ctx->fillColor(c.r, c.g, c.b, 1);
+                    label(ctx, 430, 25,
+                          jst::fmt::format("Spindle candidate  {}  {:.2f} – {:.2f} s  ·  {:.2f} s  ·  {:.1f} Hz  ·  {:.0f} µV p-p",
+                                           rows[r].label, sp->first / rate, (sp->first + sp->length) / rate,
+                                           sp->length / rate, sp->spindle.frequencyHz, sp->spindle.peakToPeakUV));
+                } else {
+                    label(ctx, 430, 25,
+                          rowFilters[r].active()
+                              ? jst::fmt::format("{}  {:.3f} s {} {:.2f} µV  (filt {:.2f})", rows[r].label,
+                                                 (first + j) / rate, clockAt(double(first + j)), raw[r][j], shown[r][j])
+                              : jst::fmt::format("{}  {:.3f} s {} {:.2f} µV", rows[r].label, (first + j) / rate,
+                                                 clockAt(double(first + j)), raw[r][j]));
+                }
             }
         }
     }

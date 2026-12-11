@@ -6,6 +6,10 @@
 #include "../src/events.hh"
 #include "../src/montage.hh"
 #include "../src/spectral.hh"
+#include "../src/spindles.hh"
+#include <chrono>
+#include <random>
+#include <thread>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -37,6 +41,35 @@ std::filesystem::path recording(const std::string &name, const std::string &chan
     const float samples[] = {1, 2, 3, 4};
     std::ofstream(dir / (name + ".eeg"), std::ios::binary).write(reinterpret_cast<const char *>(samples), sizeof samples);
     return dir / (name + ".vhdr");
+}
+// Synthetic sleep EEG in µV at `rate`: white noise (SD 8), a 1 Hz delta wave (30 µV), optional mains-like
+// 120 Hz (50 µV), and 1.2 s 13 Hz spindles (30 µV, flat top with 0.3 s cosine tapers) starting at `onsets`
+// seconds. YASA 0.8.1 finds all of them in a NumPy version of this signal.
+std::vector<float> spindleSignal(double rate, double seconds, const std::vector<double> &onsets, bool hum = false) {
+    std::mt19937 rng(7);
+    std::normal_distribution<double> noise(0, 8);
+    std::vector<float> x(size_t(seconds * rate));
+    for (size_t i = 0; i < x.size(); ++i) {
+        const double t = i / rate;
+        double v = noise(rng) + 30 * std::sin(2 * std::numbers::pi * 1.0 * t);
+        if (hum) v += 50 * std::sin(2 * std::numbers::pi * 120 * t);
+        for (double onset : onsets) {
+            if (t >= onset && t < onset + 1.2) {
+                const double u = (t - onset) / 1.2, edge = std::min(u, 1 - u);
+                const double envelope = edge < .25 ? .5 - .5 * std::cos(4 * std::numbers::pi * edge) : 1;
+                v += 30 * envelope * std::sin(2 * std::numbers::pi * 13 * t);
+            }
+        }
+        x[i] = float(v);
+    }
+    return x;
+}
+// Planted onsets (s) found within 0.3 s by some candidate, and candidates matching none.
+std::pair<int, int> spindleHits(const std::vector<double> &planted, const std::vector<double> &found) {
+    int hits = 0, extra = 0;
+    for (double p : planted) hits += std::any_of(found.begin(), found.end(), [&](double f) { return std::abs(f - p) < 0.3; });
+    for (double f : found) extra += std::none_of(planted.begin(), planted.end(), [&](double p) { return std::abs(f - p) < 0.3; });
+    return {hits, extra};
 }
 void write(const std::string &path, const std::vector<double> &v) {
     std::ofstream f(path);
@@ -186,6 +219,89 @@ int main(int argc, char **argv) {
                   stageAt(spans, 109) == Stage::R && stageAt(spans, 124) == Stage::N3 && stageAt(spans, 125) == Stage::None &&
                   stageAt(stageSpans({Stage::N2}, {50}, {30}, 125, 30), 10) == Stage::None,
               "stage lookup by frame");
+    }
+
+    std::cout << "Spindle candidates\n";
+    {
+        std::vector<double> planted;
+        for (int k = 0; k < 30; ++k) planted.push_back(10.3 + 20 * k);
+        const double rate = 100;
+        const auto x = spindleSignal(rate, 610, planted);
+        const auto found = detectSpindles(x, rate);
+        std::vector<double> onsets;
+        bool frequencies = !found.empty(), durations = !found.empty();
+        for (const auto &sp : found) {
+            onsets.push_back(sp.first / rate);
+            frequencies = frequencies && sp.frequencyHz > 12 && sp.frequencyHz < 14;
+            const double d = (sp.last - sp.first) / rate;
+            durations = durations && d > 0.5 && d < 2;
+        }
+        auto [hits, extra] = spindleHits(planted, onsets);
+        check(hits == 30 && extra == 0, "planted 13 Hz spindles found (" + std::to_string(hits) + "/30, " +
+                                            std::to_string(extra) + " extra)");
+        check(frequencies && durations, "candidates are 12-14 Hz and 0.5-2 s long");
+        std::vector<uint8_t> mask(x.size(), 0);
+        std::fill(mask.begin() + mask.size() / 2, mask.end(), 1);
+        const auto masked = detectSpindles(x, rate, mask);
+        check(!masked.empty() && std::all_of(masked.begin(), masked.end(), [&](const Spindle &sp) {
+                  return sp.first >= mask.size() / 2;
+              }), "no candidates outside the stage mask");
+        check(detectSpindles(std::vector<float>(x.size(), 0.f), rate).empty(), "flat signal is skipped");
+        check(spindleDecimation(500) == 5 && spindleDecimation(256) == 2 && spindleDecimation(100) == 1 &&
+                  spindleDecimation(50) == 1, "downsampling keeps at least 100 Hz");
+    }
+    std::cout << "Spindle job (whole-recording pass)\n";
+    try {
+        // 500 Hz, two channels: spindles plus a 120 Hz hum on the first (it would alias to 20 Hz
+        // without the anti-alias filter), noise on the second. One spindle crosses the 60 s chunk edge.
+        const double rate = 500, seconds = 300;
+        std::vector<double> planted{12.4, 33.1, 59.6, 91.2, 130.7, 171.5, 205.2, 244.8, 281.3};
+        auto first = spindleSignal(rate, seconds, planted, true);
+        std::mt19937 rng(11);
+        std::normal_distribution<double> noise(0, 8);
+        auto dir = std::filesystem::temp_directory_path() / "eeg-reader-test";
+        std::filesystem::create_directories(dir);
+        std::ofstream(dir / "spindles.vhdr", std::ios::binary)
+            << "Brain Vision Data Exchange Header File Version 1.0\r\n[Common Infos]\r\nCodepage=UTF-8\r\n"
+            << "DataFile=spindles.eeg\r\nMarkerFile=spindles.vmrk\r\nDataFormat=BINARY\r\n"
+            << "DataOrientation=MULTIPLEXED\r\nNumberOfChannels=2\r\nSamplingInterval=2000\r\n"
+            << "[Binary Infos]\r\nBinaryFormat=IEEE_FLOAT_32\r\n[Channel Infos]\r\nCh1=Cz,,1,µV\r\nCh2=Pz,,1,µV\r\n";
+        std::ofstream(dir / "spindles.vmrk", std::ios::binary)
+            << "Brain Vision Data Exchange Marker File Version 1.0\r\n[Common Infos]\r\nCodepage=UTF-8\r\n"
+            << "DataFile=spindles.eeg\r\n[Marker Infos]\r\n";
+        {
+            std::ofstream data(dir / "spindles.eeg", std::ios::binary);
+            for (float v : first) {
+                const float pair[2] = {v, float(noise(rng))};
+                data.write(reinterpret_cast<const char *>(pair), sizeof pair);
+            }
+        }
+        RowSpec cz;
+        cz.label = "Cz";
+        cz.terms = {{0, 1.0}};
+        SpindleJob job((dir / "spindles.vhdr").string(), {{3, cz}}, {}, {});
+        for (int i = 0; i < 600 && !job.finished(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        check(job.finished() && job.error().empty() && job.analysisRate() == 100, "job finishes at 100 Hz: " + job.error());
+        std::vector<double> onsets;
+        bool rows = true;
+        for (const auto &c : job.results()) {
+            onsets.push_back(c.first / rate);
+            rows = rows && c.display == 3 && c.length > rate / 2;
+        }
+        auto [hits, extra] = spindleHits(planted, onsets);
+        check(hits == int(planted.size()) && extra == 0 && rows,
+              "job finds every planted spindle in recording frames on its row (" + std::to_string(hits) + "/" +
+                  std::to_string(planted.size()) + ", " + std::to_string(extra) + " extra)");
+        // Only N2 from 100 to 200 s is searched when stages are given.
+        SpindleJob staged((dir / "spindles.vhdr").string(), {{0, cz}}, {},
+                          {{0, 50000, Stage::W}, {50000, 50000, Stage::N2}, {100000, 50000, Stage::R}});
+        for (int i = 0; i < 600 && !staged.finished(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const auto inN2 = staged.results();
+        check(staged.staged() && !inN2.empty() && std::all_of(inN2.begin(), inN2.end(), [&](const auto &c) {
+                  return c.first >= 50000 && c.first < 100000;
+              }), "with stages, only N1-N3 is searched");
+    } catch (const std::exception &e) {
+        check(false, std::string("spindle job: ") + e.what());
     }
 
     std::cout << "Montage\n";

@@ -224,6 +224,32 @@ int main(int argc, char** argv) try {
         require(!near(667,163,{158,122,250}), "hypnogram off hides the strip");
         ok(graph->blockReconfigure("traces", {{"hypnogram",true}}), "hypnogram on");
     }
+    // Spindle candidates (60 s Cz at 250 Hz, spindles planted at 12.3, 25.1, 38.4 and 51.0 s, no
+    // stages): with the overview on, the single Cz row spans y 135..660 and each candidate has an
+    // orange bar along its lower edge (y 656..658). The 10-20 s window shows the 12.3 s spindle only.
+    {
+        std::string spindles=argv[3];
+        spindles.replace(spindles.rfind("synthetic.vhdr"),14,"synthetic-spindles.vhdr");
+        ok(graph->blockReconfigure("recording", {{"filepath",spindles}}), "open spindle recording");
+        compute();
+        ok(graph->blockReconfigure("recording", {{"startSeconds",F64{10}}}), "seek 10 s");
+        compute();
+        tensor=state("recording").outputs.at("signal").tensor;
+        surface=state("traces").surfaces.at(0);
+        ok(graph->blockReconfigure("traces", {{"spindles",true}}), "spindles on");
+        for(int i=0;i<40;++i){ ok(instance->present(),"present spindles"); std::this_thread::sleep_for(std::chrono::milliseconds(25)); }
+        auto sp=capture("-spindles");
+        auto orange=[&](int x){ auto p=&sp[(657*1280+x)*4]; return p[0]>200 && p[1]>100 && p[1]<170 && p[2]<100; };
+        require(orange(420), "spindle candidate bar under the 12.3 s spindle");
+        require(!orange(800) && !orange(1150), "no candidate bars away from it");
+        ok(graph->blockReconfigure("traces", {{"spindles",false}}), "spindles off");
+        sp=capture("-spindles-off");
+        require(!orange(420), "spindles off hides the candidates");
+        ok(graph->blockReconfigure("recording", {{"filepath",std::string(argv[3])}}), "reopen synthetic recording");
+        compute();
+        tensor=state("recording").outputs.at("signal").tensor;
+        surface=state("traces").surfaces.at(0);
+    }
     // A 2x (Retina/HiDPI) node of 1280 x 720 points: the surface follows the framebuffer size and
     // the layout is unchanged in points, so every coordinate doubles in pixels.
     SurfaceEvent resize;
@@ -248,7 +274,7 @@ int main(int argc, char** argv) try {
     require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==10000, "resized overview click centres the window");
     ok(instance->stop(), "stop");
     ok(instance->destroy(), "destroy");
-    std::cout << "PASS: plugin, calibration, traces, event timing, hypnogram, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
+    std::cout << "PASS: plugin, calibration, traces, event timing, hypnogram, spindle candidates, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
 #ifdef _WIN32
     // CyberEther 2.0.0 destroys its Vulkan backend in jetstream.dll's DLL shutdown, after the NVIDIA
     // driver has detached, and crashes with 0xC0000005. Everything above has already been torn down
