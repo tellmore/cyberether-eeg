@@ -13,7 +13,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-root = Path(__file__).resolve().parents[1]
+from cyberether import ROOT, source_version
+
+root = ROOT
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("source", type=Path)
 parser.add_argument("--compiler", default="x86_64-w64-mingw32-g++")
@@ -23,7 +25,9 @@ with tempfile.TemporaryDirectory() as tmp:
     sdk = Path(tmp) / "jetstream"
     sdk.mkdir()
     # Same substitutions as tools/build_windows.py.
-    values = dict(version='2.0.0', version_major='2', version_minor='0', version_patch='0',
+    version = source_version(source)
+    major, minor, patch = version.split('.')
+    values = dict(version=version, version_major=major, version_minor=minor, version_patch=patch,
                   build_id='windows-x86_64', buildtype='release', optimization='3', debug='false', native='false')
     enabled = {'JST_IS_SHARED', 'JST_RELEASE_MODE', 'JST_OS_WINDOWS', 'JETSTREAM_BACKEND_CPU_AVAILABLE',
                'JETSTREAM_LOADER_FMT_AVAILABLE'}

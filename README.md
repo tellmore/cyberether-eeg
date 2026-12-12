@@ -3,7 +3,7 @@
 
 # CyberEther EEG Viewer
 
-Browse BrainVision EEG recordings in **CyberEther 2.0.0** on **macOS (Apple Silicon)** and **Windows x64**. View filtered or raw traces with sleep and ERP montages, coloured recording events, per-channel multitaper waterfalls, power spectra, a whole-recording spectrogram overview and a hypnogram of scored sleep stages from one shared source tree.
+Browse BrainVision EEG recordings in **CyberEther 2.1.0 or 2.0.0** on **macOS (Apple Silicon)** and **Windows x64**. View filtered or raw traces with sleep and ERP montages, coloured recording events, per-channel multitaper waterfalls, power spectra, a whole-recording spectrogram overview and a hypnogram of scored sleep stages from one shared source tree.
 
 This is an independent, third-party plugin for [CyberEther](https://github.com/luigifcruz/CyberEther). It is not affiliated with or endorsed by the CyberEther project.
 
@@ -11,22 +11,24 @@ This is an independent, third-party plugin for [CyberEther](https://github.com/l
 
 ## Choose your platform
 
-| Platform | Launcher | Plugin bundle |
-| --- | --- | --- |
-| macOS, Apple Silicon | `Open EEG Viewer.command` | `dist/CyberEtherEEG.cep` |
-| Windows x64 | `Open EEG Viewer.cmd` | `dist/CyberEtherEEG-windows-x86_64.cep` |
+A CyberEther plugin loads only in the exact CyberEther version it was built for, so there is one bundle per version and platform. Use the one matching your installed CyberEther (**Help → About**, or `cyberether --version`); the launchers pick it for you.
+
+| Platform | Launcher | CyberEther 2.1.0 | CyberEther 2.0.0 |
+| --- | --- | --- | --- |
+| macOS, Apple Silicon | `Open EEG Viewer.command` | `dist/CyberEtherEEG-2.1.0-macos-arm64.cep` | `dist/CyberEtherEEG-2.0.0-macos-arm64.cep` |
+| Windows x64 | `Open EEG Viewer.cmd` | `dist/CyberEtherEEG-2.1.0-windows-x86_64.cep` | `dist/CyberEtherEEG-2.0.0-windows-x86_64.cep` |
 
 **Build status:** both bundles are version **0.6.0**, which adds the hypnogram strip for recordings with scored sleep stages and the HMC sleep demo. The Mac bundle is tested against the installed macOS CyberEther 2.0.0 runtime. The Windows bundle is built with MSVC (Visual Studio 2026 Build Tools) and tested on Windows 11 x64 with an NVIDIA GPU: the DSP unit tests and all synthetic GPU integration checks pass, and the PhysioNet demo recording opens and closes cleanly in CyberEther 2.0.0. Intel Macs and Windows ARM64 are not covered by these bundles.
 
 ## Quick start
 
-1. Install CyberEther **2.0.0** for your platform.
+1. Install CyberEther **2.1.0** (or keep 2.0.0) for your platform.
 2. Download/extract this project, including `dist/` and `examples/`.
 3. Install Python 3 to use the launcher. On Windows, include Tkinter (the standard Python installer normally supplies it).
 4. Double-click the launcher for your platform and choose a **`.vhdr`** file. On Windows you can also drag the header onto the `.cmd` launcher.
 5. Keep the header's referenced **`.eeg`** and **`.vmrk`** files available alongside it. Download cloud-hosted files locally before opening them.
 
-The launchers load the plugin for that session and save an editable flowgraph per recording in `recordings/`. They expect CyberEther at `/Applications/CyberEther.app` on Mac or `%LOCALAPPDATA%\CyberEther\current` on Windows. For other installation locations, register the plugin directly in CyberEther as described below.
+The launchers load the bundle for the installed CyberEther version for that session and save an editable flowgraph per recording in `recordings/`. They expect CyberEther at `/Applications/CyberEther.app` on Mac or `%LOCALAPPDATA%\CyberEther\current` on Windows. For other installation locations, register the plugin directly in CyberEther as described below.
 
 ## Try a public EEG recording
 
@@ -79,7 +81,7 @@ The motor-imagery recording is from Schalk (2009), EEG Motor Movement/Imagery Da
 - **Display → Power spectrum (PSD)** plots averaged power spectra of the displayed rows over the window: Welch estimates from 50%-overlapping Hann segments of about 2 s (rounded up to a power of two), one-sided, in dB re 1 µV²/Hz on an automatic 10 dB grid. Spectra use the raw rows, not the display filter. Bands are shaded alternately, a legend names each row, and hovering reports the frequency and the level of the nearest curve.
 - To start at a particular recording from Terminal, pass its path to the launcher, for example `./"Open EEG Viewer.command" "/path/to/recording.vhdr"`. Add `--filter mi` (or `erp`, `raw`) to choose the display filter, as in `./"Open EEG Viewer.command" --filter erp "/path/to/recording.vhdr"`; on Windows use `"Open EEG Viewer.cmd" --filter erp C:\path\to\recording.vhdr`.
 
-For persistent registration in CyberEther 2.0.0, open **Settings → Registry → Plugins → Add** and select the bundle for your platform from the table above. CyberEther copies it into plugin storage. Open `examples/eeg-viewer.yml` or the bundled example and select a header in **BrainVision Source**. When updating a registered plugin, replace/re-register the bundle and restart CyberEther; changing the project copy alone does not update the registered copy.
+For persistent registration in CyberEther, open **Settings → Registry → Plugins → Add** and select the bundle for your platform and CyberEther version from the table above. CyberEther copies it into plugin storage. Open `examples/eeg-viewer.yml` or the bundled example and select a header in **BrainVision Source**. When updating a registered plugin, replace/re-register the bundle and restart CyberEther; changing the project copy alone does not update the registered copy.
 
 ## Supported data
 
@@ -89,26 +91,31 @@ The reader handles BrainVision recordings with text headers and markers (UTF-8, 
 
 ### macOS (Apple Silicon)
 
-The released bundle targets the installed CyberEther 2.0.0 app. Building from source requires Xcode Command Line Tools, pkg-config, Meson 1.11 or newer, Ninja, glslang, spirv-cross, Python 3 and NumPy. Use matching tagged source to generate development headers and link the plugin to the app's own Jetstream library. Run from this project folder with a separate directory for upstream source and SDK build files.
+Building from source requires Xcode Command Line Tools, pkg-config, Meson 1.11 or newer, Ninja, glslang, spirv-cross, Python 3 and NumPy. Each CyberEther version is built from its own tagged source: the source generates the development headers, and the plugin links to the installed app's Jetstream library when the app is that version, or otherwise to the one the SDK builds. Run from this project folder with a separate directory for upstream source and SDK build files; for 2.0.0, replace 2.1.0 throughout.
 
 ```sh
-git clone --depth 1 --branch v2.0.0 https://github.com/luigifcruz/CyberEther.git ../CyberEther-2.0.0
-meson setup ../CyberEther-2.0.0-sdk ../CyberEther-2.0.0 --default-library=shared --buildtype=release -Dtests=false -Dexamples=false -Dremote=disabled -Dinference=disabled
-python3 tools/build.py ../CyberEther-2.0.0 ../CyberEther-2.0.0-sdk
+git clone --depth 1 --branch v2.1.0 https://github.com/luigifcruz/CyberEther.git ../CyberEther-2.1.0
+meson setup ../CyberEther-2.1.0-sdk ../CyberEther-2.1.0 --default-library=shared --buildtype=release -Dtests=false -Dexamples=false -Dremote=disabled -Dinference=disabled
+meson compile -C ../CyberEther-2.1.0-sdk   # only needed when the installed app is another version
+python3 tools/build.py ../CyberEther-2.1.0 ../CyberEther-2.1.0-sdk
 ```
 
-Meson downloads the upstream build dependencies during SDK configuration. The packaging script uses the official 2.0.0 bundler. Loading the packaged plugin needs only the app and macOS system frameworks; the `.command` launcher also requires Python 3.
+This writes `build/2.1.0/` and `dist/CyberEtherEEG-2.1.0-macos-arm64.cep`. Meson downloads the upstream build dependencies during SDK configuration. The packaging script uses that release's official bundler. Loading the packaged plugin needs only the app and macOS system frameworks; the `.command` launcher also requires Python 3.
 
 ### Windows x64
 
-Requires CMake, MSVC C++ Build Tools with Windows SDK, Python 3, the CyberEther
-v2.0.0 source tree, and fmt 11.2.0 source. Run:
+Requires CMake, MSVC C++ Build Tools with Windows SDK, Python 3, fmt 11.2.0 source, and the
+CyberEther source tree of the version you build for (`git clone --depth 1 --branch v2.1.0
+https://github.com/luigifcruz/CyberEther.git`). Run:
 
 ```powershell
-python tools/build_windows.py C:\path\CyberEther-2.0.0 C:\path\fmt-11.2.0
+python tools/build_windows.py C:\path\CyberEther-2.1.0 C:\path\fmt-11.2.0
 ```
 
-Use `--app C:\path\CyberEther\current` for a nondefault installation.
+The script builds for the CyberEther version it finds at `%LOCALAPPDATA%\CyberEther\current`.
+To build for another version, or without installing it, unpack that release's
+`cyberether-windows-x86_64.tar.gz` and pass the folder with `--app C:\path\cyberether-2.0.0`.
+Output goes to `build\windows-x86_64-<version>\` and `dist\CyberEtherEEG-<version>-windows-x86_64.cep`.
 The script generates an import library from the installed DLL, uses the matching
 public headers and static release CRT, and packages a separate Windows bundle.
 The original Mac bundle is not overwritten. The reduced public-header config is
@@ -117,7 +124,7 @@ for this plugin only; it is not a general CyberEther backend development SDK.
 
 ## Validation
 
-Run `python3 tools/run_tests.py` after building (on Windows, `python tools\run_tests.py` after `tools/build_windows.py`). It runs the DSP unit tests (on Mac also with the portable FFT that Windows uses) and the GPU integration test with a freshly generated synthetic recording. On Mac, `--reference FIRST.vhdr SECOND.vhdr` adds the regression against two private reference recordings. `--snapshots RECORDING.vhdr` renders trace, waterfall and PSD images into `build/snapshots`. `tests/dsp_reference.py` compares the filters and Welch estimate against SciPy (`uv run tests/dsp_reference.py DIR` after `dsp_test dump DIR`). On a Mac with mingw-w64, `python3 tools/windows_syntax_check.py CYBERETHER_SOURCE` compiles every source's Windows branches before a Windows build.
+Run `python3 tools/run_tests.py` after building (on Windows, `python tools\run_tests.py` after `tools/build_windows.py`); with more than one CyberEther version built, add `--cyberether 2.1.0` (or `2.0.0`). The tests use the runtime that version was built against. It runs the DSP unit tests (on Mac also with the portable FFT that Windows uses) and the GPU integration test with a freshly generated synthetic recording. On Mac, `--reference FIRST.vhdr SECOND.vhdr` adds the regression against two private reference recordings. `--snapshots RECORDING.vhdr` renders trace, waterfall and PSD images into `build/snapshots`. `tests/dsp_reference.py` compares the filters and Welch estimate against SciPy (`uv run tests/dsp_reference.py DIR` after `dsp_test dump DIR`). On a Mac with mingw-w64, `python3 tools/windows_syntax_check.py CYBERETHER_SOURCE` compiles every source's Windows branches before a Windows build.
 
 
 Windows integration tests exercise the installed runtime and Vulkan texture capture with a synthetic recording: calibrated samples, trace colors, marker timing, a known 10 Hz spectral peak, grid expansion/restoration, seeking, play/pause, channel selection, and final-window NaN padding, the hypnogram strip (stage levels, click-to-seek and its on/off option) on a copy of the recording scored as W, N3 and R, and spindle candidates on a 250 Hz recording with four planted spindles (including stepping through them with Shift+N and Shift+P, and the density strip's bars and click-to-seek), and slow oscillations on the same recording with three planted waves (their density strip, the top-edge bars, a spindle on a wave's up-state, the tick at its sigma peak, and Alt+N and Alt+P), and review: accepting, rejecting and clearing with A, X and U, the review file, the E export, and restoring the review when the recording is reopened. `dsp_test` also checks the spindle detector on planted spindles, its stage mask, and the background pass on a 500 Hz file with a 120 Hz component and a spindle across a read boundary; and the slow-wave filter's response, planted waves, the amplitude limits, the stage mask and N2–N3 gating in the background pass; the coupling's Hilbert transform, ndPAC against YASA's, and the phase for sigma bursts planted at a wave's up-state peak and trough; and the review file (quoting, reloading, decisions for events no longer detected) and the reviewed BrainVision copy, read back with the plugin's reader. The reader was also checked against a PyCorder recording with a `-1` marker channel. Personal recordings are not included.

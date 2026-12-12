@@ -2,12 +2,15 @@
 """Run the EEG plugin test suite after building with tools/build.py (macOS) or
 tools/build_windows.py (Windows x64).
 
-    python3 tools/run_tests.py [--reference FIRST.vhdr SECOND.vhdr] [--snapshots RECORDING.vhdr]
+    python3 tools/run_tests.py [--cyberether VERSION] [--reference FIRST.vhdr SECOND.vhdr]
+                               [--snapshots RECORDING.vhdr]
 
 Runs the DSP unit tests, then the GPU integration test against a freshly generated
 synthetic recording. --reference adds the regression against the two private reference recordings
 the checks in tests/recording_smoke.cc were written for (macOS only). --snapshots renders a
-few PNG/PPM views of any recording into build/snapshots for visual review.
+few PNG/PPM views of any recording into build/snapshots for visual review. --cyberether picks the
+CyberEther version to test when more than one has been built; the tests run against the runtime
+that version was built against.
 """
 import argparse
 import os
@@ -16,25 +19,43 @@ import sys
 import tempfile
 from pathlib import Path
 
-root = Path(__file__).resolve().parents[1]
+from cyberether import ROOT, bundle as bundle_path
+
+root = ROOT
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("--reference", type=Path, nargs=2, metavar=("FIRST", "SECOND"),
                     help="the two reference recordings for the regression in tests/recording_smoke.cc")
 parser.add_argument("--snapshots", type=Path, help="recording to render for visual review")
+parser.add_argument("--cyberether", metavar="VERSION", help="CyberEther version to test (default: the only one built)")
 args = parser.parse_args()
 
 windows = sys.platform == "win32"
+# Builds made by tools/build.py (build/<version>) or tools/build_windows.py
+# (build/windows-x86_64-<version>), each with the runtime it was built against in runtime.txt.
+prefix = "windows-x86_64-" if windows else ""
+built = {d.name[len(prefix):]: d for d in (root / "build").glob(prefix + "*.*.*") if (d / "runtime.txt").exists()}
+if args.cyberether:
+    if args.cyberether not in built:
+        parser.error(f"CyberEther {args.cyberether} has not been built; built: {', '.join(sorted(built)) or 'none'}.")
+    version = args.cyberether
+elif len(built) == 1:
+    version = next(iter(built))
+else:
+    parser.error("Build first with tools/build.py or tools/build_windows.py." if not built else
+                 f"Choose a version with --cyberether: {', '.join(sorted(built))}.")
+runtime = (built[version] / "runtime.txt").read_text().strip()
+print(f"CyberEther {version}, runtime {runtime}")
 if windows:
-    build = root / "build/windows-x86_64/cmake/Release"
+    build = built[version] / "cmake/Release"
     exe = lambda name: build / f"{name}.exe"
-    bundle = root / "dist/CyberEtherEEG-windows-x86_64.cep"
+    bundle = bundle_path(version, "windows-x86_64")
     env = dict(os.environ, PATH=str(build) + os.pathsep + os.environ["PATH"])
     integration = exe("integration_verify")
 else:
-    build = root / "build/2.0.0"
+    build = built[version]
     exe = lambda name: build / name
-    bundle = root / "dist/CyberEtherEEG.cep"
-    env = dict(os.environ, DYLD_LIBRARY_PATH="/Applications/CyberEther.app/Contents/MacOS")
+    bundle = bundle_path(version, "macos-arm64")
+    env = dict(os.environ, DYLD_LIBRARY_PATH=runtime)
     integration = exe("integration_smoke")
 graph = root / "examples/eeg-viewer.yml"
 failures = []
