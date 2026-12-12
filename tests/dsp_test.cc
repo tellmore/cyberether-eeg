@@ -284,6 +284,31 @@ int main(int argc, char **argv) {
                   !stepSpindleGroup(groups, none, 6000, 1000, true) && !stepSpindleGroup({}, none, 0, 1000, true),
               "no step past either end or without groups");
     }
+    std::cout << "Spindle density\n";
+    {
+        check(spindleBinFrames(60 * 250, 250) == 2500 && spindleBinFrames(1800 * 200, 200) == 2000 &&
+                  spindleBinFrames(uint64_t(7.1 * 3600 * 256), 256) == 120 * 256 && spindleBinFrames(100, 250) == 2500,
+              "bins of 10 s for a minute, 10 s for 30 min, 2 min for a 7 h night");
+        // 100 Hz, 10 s bins over 35 s: bins 0-2 whole, bin 3 has 5 s.
+        const std::vector<SpindleGroup> groups{{100, 200}, {950, 1100}, {1900, 2000}, {3400, 3500}};
+        auto bins = spindleDensity(groups, {}, 3500, 1000);
+        check(bins.size() == 4 && bins[0].count == 1 && bins[1].count == 2 && bins[2].count == 0 && bins[3].count == 1,
+              "each group counted once, in the bin holding its centre (950-1100 centres at 1025)");
+        check(bins[0].searched == 1000 && bins[3].searched == 500 && near(bins[3].perMinute(100), 12, 1e-9),
+              "unstaged bins are searched whole; the last partial bin's rate uses its 5 s");
+        // Stages: W 0-500, N2 500-1500, R 1500-2500, N3 2500-3500.
+        const std::vector<StageSpan> stages{{0, 500, Stage::W}, {500, 1000, Stage::N2}, {1500, 1000, Stage::R},
+                                            {2500, 1000, Stage::N3}};
+        bins = spindleDensity(groups, stages, 3500, 1000);
+        check(bins[0].searched == 500 && bins[1].searched == 500 && bins[2].searched == 500 && bins[3].searched == 500,
+              "staged bins count only N1-N3 frames");
+        check(near(bins[0].perMinute(100), 12, 1e-9) && near(bins[1].perMinute(100), 24, 1e-9),
+              "a half-N2 bin's rate is over its N2 half");
+        const std::vector<StageSpan> wake{{0, 3500, Stage::W}};
+        bins = spindleDensity({}, wake, 3500, 1000);
+        check(bins[2].searched == 0 && bins[2].perMinute(100) == 0, "a W-only bin is unsearched");
+        check(spindleDensity(groups, {}, 0, 1000).empty(), "no frames, no bins");
+    }
     std::cout << "Spindle job (whole-recording pass)\n";
     try {
         // 500 Hz, two channels: spindles plus a 120 Hz hum on the first (it would alias to 20 Hz

@@ -46,6 +46,9 @@ constexpr int stripTop = 38, stripBottom = 98, overviewShift = 66;
 // Hypnogram strip (traces display, recordings with stage markers): under the overview, or in its
 // place when the overview is off. Levels W, R, N1, N2, N3 from top to bottom.
 constexpr int hypnogramHeight = 64, hypnogramShift = 72;
+// Spindle density strip (traces display, with spindle candidates on): under the hypnogram, or in
+// the highest free strip slot.
+constexpr int densityHeight = 28, densityShift = 36;
 
 void line(EEG::Canvas* ctx, double x, double y, double x2, double y2) {
     ctx->moveTo(x, y);
@@ -107,6 +110,9 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     bool spindleCollected = false;
     std::vector<EEG::SpindleGroup> spindleGroups;   // overlapping candidates across rows, in time order
     std::optional<size_t> spindleCurrent;           // group last stepped to with Shift+N/P
+    std::vector<EEG::SpindleBin> spindleBins;       // density over the recording
+    U64 spindleBinWidth = 1;                        // frames per density bin
+    double spindleScale = 5;                        // density strip full height, per minute
     int spindlePercent = -1;                        // progress last drawn
     std::vector<U64> positions, lengths, eventChannels;
     std::vector<size_t> selected, averaged; // channels read by rows; channels in the common average
@@ -1135,6 +1141,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             spindleJob.reset();
             spindleFound.clear();
             spindleGroups.clear();
+            spindleBins.clear();
             spindleCurrent.reset();
             spindleCollected = false;
             spindlePercent = -1;
@@ -1146,6 +1153,16 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         if (spindleJob && !spindleCollected && spindleJob->finished()) {
             spindleFound = spindleJob->results();
             spindleGroups = EEG::groupSpindles(spindleFound);
+            spindleBinWidth = EEG::spindleBinFrames(frames, rate);
+            spindleBins = EEG::spindleDensity(spindleGroups, spindleJob->staged() ? stageSpans : std::vector<EEG::StageSpan>{},
+                                              frames, spindleBinWidth);
+            // A fixed scale per recording, from bins searched for at least half their length, so a
+            // short final bin with one spindle does not set it.
+            double peak = 0;
+            for (const auto &bin : spindleBins) {
+                if (2 * bin.searched >= spindleBinWidth) peak = std::max(peak, bin.perMinute(rate));
+            }
+            spindleScale = std::max(5.0, std::ceil(peak));
             spindleCollected = true;
         }
     }
@@ -1204,11 +1221,16 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     }
     bool showHypnogram() const { return hypnogram && display == "traces" && !stageSpans.empty(); }
     int hypnogramTop() const { return showOverview() ? stripBottom + 8 : stripTop; }
-    // Whether a point lies on a whole-recording strip (overview or hypnogram), which seeks on click.
+    int densityTop() const {
+        return showHypnogram() ? hypnogramTop() + hypnogramHeight + 8 : showOverview() ? stripBottom + 8 : stripTop;
+    }
+    // Whether a point lies on a whole-recording strip (overview, hypnogram or spindle density), which
+    // seeks on click.
     bool overStrips(double x, double y) const {
         if (x < left || x >= right) return false;
         return (showOverview() && y >= stripTop && y < stripBottom) ||
-               (showHypnogram() && y >= hypnogramTop() && y < hypnogramTop() + hypnogramHeight);
+               (showHypnogram() && y >= hypnogramTop() && y < hypnogramTop() + hypnogramHeight) ||
+               (showSpindles() && y >= densityTop() && y < densityTop() + densityHeight);
     }
     // (Re)starts the background spectrogram when the rows it averages change.
     void ensureOverview() {
@@ -1416,6 +1438,67 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
     }
 
+    // Spindles per minute of searched time in each bin, with W/R/unscored bins greyed when staged, a
+    // tick at the group last stepped to, and the window box.
+    void drawSpindleDensity(U64 first, U64 stride) {
+        auto ctx = context.get();
+        const double y0 = densityTop(), y1 = y0 + densityHeight, w = right - left;
+        auto frameX = [&](double frame) { return left + frame / double(frames) * w; };
+        ctx->fillColor(.08, .12, .14, 1);
+        ctx->fillRect(left, y0, w, densityHeight);
+        ctx->fillColor(.62, .68, .72, 1);
+        ctx->text(8, y0 + 12, "Spindles", true);
+        if (spindleCollected && spindleJob && spindleJob->error().empty()) {
+            ctx->text(8, y0 + 25, jst::fmt::format("0–{:g}/min", spindleScale), true);
+        }
+        if (!spindleCollected || !spindleJob || !spindleJob->error().empty()) {
+            ctx->text(left + 8, y0 + 18,
+                      !spindleJob ? "No EEG rows to search"
+                      : !spindleCollected ? jst::fmt::format("Searching for spindles {}%", int(100 * spindleJob->progress()))
+                                          : "Spindles unavailable: " + spindleJob->error(),
+                      true);
+            drawWindowBox(first, stride, y0, y1);
+            return;
+        }
+        const auto &c = spindleColor;
+        const bool staged = spindleJob->staged();
+        for (size_t i = 0; i < spindleBins.size(); ++i) {
+            const auto &bin = spindleBins[i];
+            const double x0 = frameX(double(i * spindleBinWidth));
+            const double x1 = frameX(double(std::min<U64>(frames, (i + 1) * spindleBinWidth)));
+            if (staged && !bin.searched) {
+                ctx->fillColor(.55, .58, .62, .16);
+                ctx->fillRect(x0, y0, x1 - x0, densityHeight);
+                continue;
+            }
+            if (!bin.count) continue;
+            const double h = std::min(1.0, bin.perMinute(rate) / spindleScale) * (densityHeight - 3);
+            ctx->fillColor(c.r, c.g, c.b, .85);
+            ctx->fillRect(x0, y1 - h, std::max(1.0, x1 - x0 - (x1 - x0 >= 3 ? 1 : 0)), h);
+        }
+        if (spindleCurrent && *spindleCurrent < spindleGroups.size()) {
+            ctx->fillColor(1, 1, 1, .95);
+            ctx->fillRect(frameX(spindleGroups[*spindleCurrent].centre()) - 1, y0, 2, 5);
+        }
+        drawWindowBox(first, stride, y0, y1);
+        if (mouseX >= left && mouseX < right && mouseY >= y0 && mouseY < y1 && !spindleBins.empty()) {
+            const size_t i = std::min(spindleBins.size() - 1, size_t((mouseX - left) / w * double(frames) / spindleBinWidth));
+            const auto &bin = spindleBins[i];
+            const double a = double(i * spindleBinWidth), b = double(std::min<U64>(frames, (i + 1) * spindleBinWidth));
+            const std::string where = clockStart ? clockAt(a) + "–" + clockAt(b)
+                                                 : jst::fmt::format("{:.0f}–{:.0f} s", a / rate, b / rate);
+            std::string text = "Spindles " + where + "  ·  ";
+            if (!bin.searched) {
+                text += "not searched (no N1–N3)";
+            } else {
+                text += jst::fmt::format("{} in {:.1f} min{}  ·  {:.1f}/min", bin.count, double(bin.searched) / rate / 60,
+                                         staged ? " of N1–N3" : "", bin.perMinute(rate));
+            }
+            ctx->fillColor(.85, .90, .92, 1);
+            label(ctx, 430, 25, text + "  ·  click to go there");
+        }
+    }
+
     // One vertical bar per row kind in the bottom-right corner, sized to a round voltage.
     void drawScaleBars(double rowHeight) {
         auto ctx = context.get();
@@ -1456,7 +1539,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         const auto stride = input.shape()[1];
         const U64 first = attribute<U64>(input, "eegFirstFrame");
         const U64 valid = std::min(stride, attribute<U64>(input, "eegValidFrames"));
-        top = plotTop + (showOverview() ? overviewShift : 0) + (showHypnogram() ? hypnogramShift : 0);
+        top = plotTop + (showOverview() ? overviewShift : 0) + (showHypnogram() ? hypnogramShift : 0) +
+              (showSpindles() ? densityShift : 0);
         const double rowHeight = double(bottom - top) / rows.size();
         const double duration = stride / rate;
         ctx->fillColor(0.055, 0.085, 0.105, 1);
@@ -1482,6 +1566,10 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
         if (showHypnogram()) {
             drawHypnogram(first, stride);
+        }
+        if (showSpindles()) {
+            ensureSpindles();
+            drawSpindleDensity(first, stride);
         }
         if (!hovering && !overStrip) {
             label(ctx, 430, 25,
@@ -1510,7 +1598,6 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
         ctx->stroke();
         label(ctx, left, bottom + 52, "Recording time (s)");
-        ensureSpindles();
         {
             std::string info;
             if (optionalAttribute<bool>(input, "eegPaging").value_or(false) && first % stride == 0) {

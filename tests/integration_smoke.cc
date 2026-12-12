@@ -225,8 +225,9 @@ int main(int argc, char** argv) try {
         ok(graph->blockReconfigure("traces", {{"hypnogram",true}}), "hypnogram on");
     }
     // Spindle candidates (60 s Cz at 250 Hz, spindles planted at 12.3, 25.1, 38.4 and 51.0 s, no
-    // stages): with the overview on, the single Cz row spans y 135..660 and each candidate has an
-    // orange bar along its lower edge (y 656..658). The 10-20 s window shows the 12.3 s spindle only.
+    // stages): with the overview on, the spindle density strip spans y 106..134, the single Cz row
+    // y 171..660, and each candidate has an orange bar along its lower edge (y 656..658). The
+    // 10-20 s window shows the 12.3 s spindle only.
     {
         std::string spindles=argv[3];
         spindles.replace(spindles.rfind("synthetic.vhdr"),14,"synthetic-spindles.vhdr");
@@ -242,10 +243,16 @@ int main(int argc, char** argv) try {
         auto orange=[&](int x){ auto p=&sp[(657*1280+x)*4]; return p[0]>200 && p[1]>100 && p[1]<170 && p[2]<100; };
         require(orange(420), "spindle candidate bar under the 12.3 s spindle");
         require(!orange(800) && !orange(1150), "no candidate bars away from it");
+        // Density: six 10 s bins, x 84 + (i + .5) * 194.3. Bins 1, 2, 3 and 5 hold one spindle each
+        // (6/min, the full height of a 0-6/min scale); bins 0 and 4 are empty.
+        auto bar=[&](const std::vector<U8>& img,int i){ auto p=&img[(128*1280+int(84+(i+.5)*1166/6.))*4]; return p[0]>200 && p[1]>100 && p[1]<170 && p[2]<100; };
+        require(bar(sp,1) && bar(sp,2) && bar(sp,3) && bar(sp,5), "density bars in the four spindle bins");
+        require(!bar(sp,0) && !bar(sp,4), "no density bars in the empty bins");
         // Shift+N/P centre each spindle in turn (window 10 s, so its centre is frame first+1250; the
         // detected spans start near each planted onset and last about 1.2 s). The stepped-to group
-        // gets an orange outline along the row top (y 136) at the window centre (x 667).
-        auto top=[&](const std::vector<U8>& img){ auto p=&img[(136*1280+667)*4]; return p[0]>200 && p[1]>100 && p[1]<170 && p[2]<100; };
+        // gets an orange outline along the row top at the window centre (x 667); the row starts at
+        // y 171 rather than 135 because the density strip sits above it.
+        auto top=[&](const std::vector<U8>& img){ auto p=&img[(172*1280+667)*4]; return p[0]>200 && p[1]>100 && p[1]<170 && p[2]<100; };
         auto shiftKey=[&](KeyCode k){ surface->pushInputEvent(KeyEvent{.type=KeyEventType::Press,.key=k,.modifiers={.shift=true}});
             for(int i=0;i<3;++i){ ok(instance->present(),"present key"); compute(); } };
         auto centredOn=[&](double onset){ return std::abs(double(frameNow())+1250-250*(onset+.6))<75; };
@@ -261,11 +268,16 @@ int main(int argc, char** argv) try {
         require(centredOn(25.1), "Shift+P goes back one spindle");
         key(KeyCode::N);
         require(frameNow()==7000, "plain N still jumps to the 30 s marker, 20% into the window");
+        // Clicking the density strip at 38 s centres the window there (first frame 33 s).
+        surface->pushInputEvent(MouseEvent{.type=MouseEventType::Click,.button=MouseButton::Left,.position={(84+38/60.f*1166)/1280.f,120/720.f}});
+        for(int i=0;i<3;++i){ ok(instance->present(),"present click"); compute(); }
+        require(std::abs(double(frameNow())-8250)<=2, "clicking the density strip centres the window on that time");
         ok(graph->blockReconfigure("recording", {{"startSeconds",F64{10}}}), "seek back to 10 s");
         compute();
         ok(graph->blockReconfigure("traces", {{"spindles",false}}), "spindles off");
         sp=capture("-spindles-off");
         require(!orange(420), "spindles off hides the candidates");
+        require(!bar(sp,1) && !bar(sp,2), "spindles off removes the density strip");
         ok(graph->blockReconfigure("recording", {{"filepath",std::string(argv[3])}}), "reopen synthetic recording");
         compute();
         tensor=state("recording").outputs.at("signal").tensor;

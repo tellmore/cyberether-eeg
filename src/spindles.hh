@@ -318,6 +318,51 @@ inline std::optional<size_t> stepSpindleGroup(const std::vector<SpindleGroup> &g
     return std::nullopt;
 }
 
+// Density bins for the whole-recording strip: the narrowest of 10 s, 30 s, 1, 2, 5, 10 or 20 min
+// that gives the recording at most 250 bins (2 min for nights up to 8 h).
+inline uint64_t spindleBinFrames(uint64_t frames, double rate) {
+    uint64_t bin = 1;
+    for (double seconds : {10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0}) {
+        bin = std::max<uint64_t>(1, uint64_t(std::llround(seconds * rate)));
+        if ((frames + bin - 1) / bin <= 250) break;
+    }
+    return bin;
+}
+
+// Groups whose centre falls in each bin, and the frames of the bin that were searched: N1-N3 when
+// there are stage spans (as in SpindleJob), otherwise the whole bin. The last bin may be partial.
+struct SpindleBin {
+    size_t count = 0;
+    uint64_t searched = 0;
+    double perMinute(double rate) const { return searched ? count / (double(searched) / rate / 60) : 0; }
+};
+
+inline std::vector<SpindleBin> spindleDensity(const std::vector<SpindleGroup> &groups,
+                                              const std::vector<StageSpan> &stages, uint64_t frames,
+                                              uint64_t binFrames) {
+    if (!frames || !binFrames) return {};
+    std::vector<SpindleBin> bins((frames + binFrames - 1) / binFrames);
+    if (stages.empty()) {
+        for (size_t i = 0; i < bins.size(); ++i) bins[i].searched = std::min(frames, (i + 1) * binFrames) - i * binFrames;
+    } else {
+        for (const auto &span : stages) {
+            if (span.stage != Stage::N1 && span.stage != Stage::N2 && span.stage != Stage::N3) continue;
+            const uint64_t a = std::min(span.start, frames), b = std::min(span.start + span.length, frames);
+            for (uint64_t at = a; at < b;) {
+                const size_t i = size_t(at / binFrames);
+                const uint64_t end = std::min(b, (i + 1) * binFrames);
+                bins[i].searched += end - at;
+                at = end;
+            }
+        }
+    }
+    for (const auto &g : groups) {
+        const size_t i = std::min(bins.size() - 1, size_t(g.centre() / double(binFrames)));
+        ++bins[i].count;
+    }
+    return bins;
+}
+
 // Reads the whole recording once in the background, keeps each row downsampled to about 100 Hz,
 // then detects candidates in every row. With stage spans, only N1-N3 samples are searched.
 class SpindleJob {
