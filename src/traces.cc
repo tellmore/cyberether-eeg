@@ -1192,7 +1192,13 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                     {"ValNegPeak", f(c.wave.negUV, 3)},
                     {"ValPosPeak", f(c.wave.posUV, 3)},
                     {"PTP", f(c.wave.ptpUV, 3)},
-                    {"Slope", f(c.wave.slope, 3)}};
+                    {"Slope", f(c.wave.slope, 3)},
+                    {"Spindle", c.withSpindle ? "1" : "0"}};
+        if (c.wave.coupling) {
+            r.values["SigmaPeak"] = f(c.sigmaPeak / rate, 4);
+            r.values["PhaseAtSigmaPeak"] = f(c.wave.phase, 6);
+            r.values["ndPAC"] = f(c.wave.ndPAC, 6);
+        }
         return r;
     }
     template <typename Candidate> EEG::Verdict verdictOf(const Candidate &c) const {
@@ -1480,6 +1486,57 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             if (verdict != EEG::Verdict::Unreviewed && x1 - x0 > 12) drawVerdictMark(verdict, x0 + 3, y0 + 6, c);
         }
     }
+    // A tick from the row top at each slow wave's sigma (12-16 Hz) peak within ±1 s of its trough,
+    // solid when the coupling is significant; drawn over the spindles, which often cover it.
+    void drawSigmaTicks(U64 first, U64 valid, U64 stride, double rowHeight) {
+        auto ctx = context.get();
+        for (const auto &w : waveFound) {
+            if (!w.wave.coupling || w.display >= rows.size() || w.sigmaPeak < first || w.sigmaPeak >= first + valid) continue;
+            const double fade = verdictOf(w) == EEG::Verdict::Rejected ? .6 : 1;
+            ctx->fillColor(1, 1, 1, (w.wave.ndPAC > 0 ? .95 : .4) * fade);
+            ctx->fillRect(left + double(w.sigmaPeak - first) * (right - left) / stride - 1, top + w.display * rowHeight + 1, 2, 9);
+        }
+    }
+    // Circular mean of the slow-wave phase at the sigma peak, its consistency R (0 = spread evenly,
+    // 1 = always the same phase) and how many waves have a spindle with them, over waves whose
+    // negative peak falls in [a, b).
+    struct CouplingSummary {
+        size_t waves = 0, withPhase = 0, withSpindle = 0;
+        double phase = 0, r = 0;
+    };
+    CouplingSummary couplingIn(U64 a, U64 b) const {
+        CouplingSummary out;
+        double c = 0, s = 0;
+        for (const auto &w : waveFound) {
+            if (w.negPeak < a || w.negPeak >= b) continue;
+            ++out.waves;
+            out.withSpindle += w.withSpindle;
+            if (!w.wave.coupling) continue;
+            ++out.withPhase;
+            c += std::cos(w.wave.phase);
+            s += std::sin(w.wave.phase);
+        }
+        if (out.withPhase) {
+            out.phase = std::atan2(s, c);
+            out.r = std::hypot(c, s) / double(out.withPhase);
+        }
+        return out;
+    }
+    // A slow-wave phase as degrees from the positive (up-state) peak: 0 is the peak, ±180 the trough.
+    static std::string phaseText(double radians) {
+        const int degrees = int(std::lround(radians * 180 / std::numbers::pi));
+        return degrees == 0 ? "at the up-peak" : jst::fmt::format("{}° {} up-peak", std::abs(degrees), degrees < 0 ? "before" : "after");
+    }
+    // "σ peak 25° after up-peak, R 0.47 · 12% with spindle"; compact: "σ +25°, R 0.47".
+    static std::string couplingText(const CouplingSummary &c, bool compact = false) {
+        if (!c.waves) return "";
+        if (compact) {
+            return c.withPhase ? jst::fmt::format("σ {:+.0f}°, R {:.2f}", c.phase * 180 / std::numbers::pi, c.r) : "";
+        }
+        std::string text = c.withPhase ? jst::fmt::format("σ peak {}, R {:.2f}", phaseText(c.phase), c.r) : "";
+        return text + (text.empty() ? "" : " · ") +
+               jst::fmt::format("{:.0f}% with spindle", 100.0 * double(c.withSpindle) / double(c.waves));
+    }
     const EEG::SpindleCandidate *spindleAt(size_t row, U64 frame) const {
         for (const auto &sp : spindleFound) {
             if (sp.display == row && frame >= sp.first && frame < sp.first + sp.length) return &sp;
@@ -1493,7 +1550,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         return nullptr;
     }
     // "Spindles: searching 40%", or the counts in the window and in the recording, for each kind shown.
-    std::string eventStatus(U64 first, U64 valid) const {
+    std::string eventStatus(U64 first, U64 valid, bool coupling = true) const {
         if (!showEvents()) return "";
         const std::string what = showSpindles() && showSlowWaves() ? "Spindles and slow waves"
                                  : showSpindles()                  ? "Spindles"
@@ -1512,6 +1569,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 part += jst::fmt::format(" · {}/{}", *track.current + 1, track.groups.size());
             }
             part += reviewCounts(waves);
+            if (waves && coupling && !found.empty()) part += " · " + couplingText(couplingIn(0, frames));
             status += (status.empty() ? "" : "   ·   ") + part;
         };
         if (showSpindles()) add("Spindles", spindleFound, spindleTrack, "N1–N3", false);
@@ -1803,8 +1861,15 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 text += jst::fmt::format("{} in {:.1f} min{}  ·  {:.1f}/min", bin.count, double(bin.searched) / rate / 60,
                                          staged ? std::string(" of ") + stages : std::string(), bin.perMinute(rate));
             }
+            std::vector<std::string> forms{text + "  ·  click to go there", text};
+            if (&track == &waveTrack && bin.searched && bin.count) {
+                const auto c = couplingIn(U64(a), U64(b));
+                forms.insert(forms.begin(), {text + "  ·  " + couplingText(c), text + "  ·  " + couplingText(c, true)});
+            }
             ctx->fillColor(.85, .90, .92, 1);
-            label(ctx, 430, 25, text + "  ·  click to go there");
+            // The longest form that fits beside the time readout.
+            auto fitting = std::find_if(forms.begin(), forms.end(), [&](const auto &f) { return ctx->textWidth(f) <= width - 430 - 8; });
+            label(ctx, 430, 25, fitting == forms.end() ? forms.back() : *fitting);
         }
     }
 
@@ -1924,12 +1989,14 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 stage != EEG::Stage::None) {
                 info += (info.empty() ? "" : "   ·   ") + stageText(stage);
             }
-            // The clock range is left out when the line would not fit with the event status.
-            const auto status = eventStatus(first, valid);
+            // When the line would not fit, the clock range goes first, then the night's coupling summary.
             const std::string clock = clockStart ? clockAt(double(first)) + " – " + clockAt(double(first + stride)) : "";
             auto join = [](std::string a, const std::string &b) { return b.empty() ? a : a + (a.empty() ? "" : "   ·   ") + b; };
-            const std::string full = join(join(info, clock), status);
-            info = ctx->textWidth(full) <= width - (left + 220) - 8 ? full : join(info, status);
+            auto fits = [&](const std::string &text) { return ctx->textWidth(text) <= width - (left + 220) - 8; };
+            const auto status = eventStatus(first, valid);
+            if (const auto full = join(join(info, clock), status); fits(full)) info = full;
+            else if (const auto shorter = join(info, status); fits(shorter)) info = shorter;
+            else info = join(info, eventStatus(first, valid, false));
             ctx->fillColor(.62, .68, .72, 1);
             label(ctx, left + 220, bottom + 52, info);
             ink();
@@ -1939,6 +2006,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         if (eventJob) eventPercent = int(100 * eventJob->progress());
         if (showSlowWaves()) drawSlowWaves(first, valid, stride, rowHeight);
         if (showSpindles()) drawSpindles(first, valid, stride, rowHeight);
+        if (showSlowWaves()) drawSigmaTicks(first, valid, stride, rowHeight);
         if (showEvents()) drawStaleReview(first, valid, stride, rowHeight);
         for (size_t i = 0; i < rows.size(); ++i) {
             const auto *data = shown[i].data();
@@ -2044,12 +2112,28 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 } else if (const auto *w = showSlowWaves() ? slowWaveAt(r, first + j) : nullptr) {
                     const auto &c = waveColor;
                     ctx->fillColor(c.r, c.g, c.b, 1);
-                    label(ctx, 430, 25,
-                          jst::fmt::format("Slow oscillation  {}  {:.2f} – {:.2f} s  ·  {:.2f} s  ·  {:.0f} / +{:.0f} µV  ·  "
-                                           "{:.0f} µV p-p  ·  {:.2f} Hz",
-                                           rows[r].label, w->first / rate, (w->first + w->length) / rate,
-                                           w->length / rate, w->wave.negUV, w->wave.posUV, w->wave.ptpUV,
-                                           w->wave.frequencyHz));
+                    // The longest form that fits beside the time readout.
+                    std::string coupling = w->wave.coupling
+                                               ? jst::fmt::format("  ·  σ peak {:+.2f} s, {}  ·  ndPAC {:.2f}",
+                                                                  (double(w->sigmaPeak) - double(w->negPeak)) / rate,
+                                                                  phaseText(w->wave.phase), w->wave.ndPAC)
+                                               : "";
+                    if (w->withSpindle) coupling += "  ·  spindle";
+                    const std::string forms[] = {
+                        jst::fmt::format("Slow osc.  {}  {:.2f} – {:.2f} s  ·  {:.0f} µV p-p  ·  {:.2f} Hz{}", rows[r].label,
+                                         w->first / rate, (w->first + w->length) / rate, w->wave.ptpUV,
+                                         w->wave.frequencyHz, coupling),
+                        jst::fmt::format("Slow osc.  {}  {:.2f} s  ·  {:.0f} µV{}", rows[r].label, w->first / rate,
+                                         w->wave.ptpUV, coupling),
+                        jst::fmt::format("SO  {:.2f} s{}", w->first / rate, coupling)};
+                    std::string text = forms[2];
+                    for (const auto &form : forms) {
+                        if (ctx->textWidth(form) <= width - 430 - 8) {
+                            text = form;
+                            break;
+                        }
+                    }
+                    label(ctx, 430, 25, text);
                 } else {
                     label(ctx, 430, 25,
                           rowFilters[r].active()

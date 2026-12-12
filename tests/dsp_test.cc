@@ -8,6 +8,7 @@
 #include "../src/spectral.hh"
 #include "../src/spindles.hh"
 #include "../src/review.hh"
+#include "../src/coupling.hh"
 #include <chrono>
 #include <random>
 #include <thread>
@@ -378,6 +379,63 @@ int main(int argc, char **argv) {
         check(half.size() == 7 && std::all_of(half.begin(), half.end(), [&](const auto &w) { return w.negPeak < mask.size() / 2; }),
               "only waves with masked peaks count");
         check(detectSlowWaves(std::vector<float>(size_t(600 * rate), 0.0f), rate).empty(), "a flat signal is skipped");
+    }
+    std::cout << "Slow-wave / sigma coupling\n";
+    {
+        const double rate = 128;
+        // The analytic signal of a cosine has its phase and unit amplitude, away from the ends.
+        std::vector<double> cosine(size_t(60 * rate));
+        for (size_t i = 0; i < cosine.size(); ++i) cosine[i] = std::cos(2 * std::numbers::pi * 0.8 * double(i) / rate);
+        const auto phase = analytic(cosine, true), amplitude = analytic(cosine, false);
+        double worstPhase = 0, worstAmplitude = 0;
+        for (size_t i = size_t(10 * rate); i < size_t(50 * rate); ++i) {
+            const double expected = 2 * std::numbers::pi * 0.8 * double(i) / rate;
+            worstPhase = std::max(worstPhase, std::abs(std::remainder(double(phase[i]) - expected, 2 * std::numbers::pi)));
+            worstAmplitude = std::max(worstAmplitude, std::abs(double(amplitude[i]) - 1));
+        }
+        check(worstPhase < 0.01 && worstAmplitude < 0.01, "the Hilbert transform gives a cosine's phase and amplitude");
+        // ndPAC against numpy (YASA's _norm_direct_pac) on a modulated amplitude: 0.7024927297674596.
+        std::vector<float> pha(257), amp(257);
+        for (size_t i = 0; i < pha.size(); ++i) {
+            const double t = double(i);
+            pha[i] = float(std::atan2(std::sin(2 * std::numbers::pi * t / 128 - 0.3), std::cos(2 * std::numbers::pi * t / 128 - 0.3)));
+            amp[i] = float(1.5 + std::cos(double(pha[i]) - 0.4) + 0.1 * std::sin(t * 0.7));
+        }
+        check(std::abs(normDirectPAC(pha.data(), amp.data(), pha.size()) - 0.7024927297674596) < 1e-6,
+              "normalized direct PAC matches YASA's");
+        std::vector<float> flat(257, 1.0f);
+        check(normDirectPAC(pha.data(), flat.data(), flat.size()) == 0, "a constant amplitude has no coupling");
+        // Slow waves with a 13 Hz burst at the up-state peak (trough + 0.625 s), at the trough, and none;
+        // the first wave's trough is 0.6 s into the signal, too close to the start for a ±1 s window.
+        auto x = noiseSignal(rate, 120, 9);
+        auto burst = [&](double centre) {
+            for (size_t i = size_t((centre - 0.4) * rate); i < size_t((centre + 0.4) * rate); ++i) {
+                const double t = double(i) / rate - centre;
+                x[i] += float(40 * std::exp(-t * t / (2 * 0.12 * 0.12)) * std::sin(2 * std::numbers::pi * 13 * t));
+            }
+        };
+        const std::vector<double> starts{0.3, 20.3, 40.3, 60.3};
+        for (double t : starts) plantSlowWave(x, rate, t, 100);
+        burst(20.3 + 0.3125 + 0.625);
+        burst(40.3 + 0.3125);
+        std::vector<double> filtered;
+        auto waves = detectSlowWaves(x, rate, {}, {}, &filtered);
+        coupleSlowWaves(x, filtered, rate, waves);
+        auto near = [&](double trough) -> const SlowWave * {
+            for (const auto &w : waves) if (std::abs(double(w.negPeak) / rate - trough) < 0.15) return &w;
+            return nullptr;
+        };
+        const auto *edge = near(0.6125), *up = near(20.6125), *down = near(40.6125), *none = near(60.6125);
+        check(edge && up && down && none, "the four planted waves are found");
+        if (edge && up && down && none) {
+            check(!edge->coupling, "a wave within 1 s of the start has no coupling window");
+            check(up->coupling && std::abs(up->phase) < 0.35 && up->ndPAC > 0 &&
+                      std::abs(double(up->sigmaPeak) / rate - 21.2375) < 0.05,
+                  "sigma at the up-state peak: phase near 0, significant (" + std::to_string(up->phase) + ")");
+            check(down->coupling && std::abs(std::abs(down->phase) - std::numbers::pi) < 0.35 && down->ndPAC > 0,
+                  "sigma at the trough: phase near ±π (" + std::to_string(down->phase) + ")");
+            check(none->coupling && none->ndPAC < up->ndPAC, "without a burst the coupling is weaker");
+        }
     }
     std::cout << "Event review\n";
     try {

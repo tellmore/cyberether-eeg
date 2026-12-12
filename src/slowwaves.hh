@@ -31,6 +31,11 @@ struct SlowWave {
     size_t start = 0, negPeak = 0, mid = 0, posPeak = 0, end = 0;
     double negUV = 0, posUV = 0, ptpUV = 0, slope = 0; // slope in uV/s, from the negative peak to mid
     double frequencyHz = 0;
+    // Coupling with sigma activity (src/coupling.hh), when its ±1 s window fits in the signal.
+    bool coupling = false;
+    size_t sigmaPeak = 0;    // sample of the largest sigma envelope within ±1 s of the negative peak
+    double phase = 0;        // slow-wave phase there, in radians (0 = positive peak, ±π = trough)
+    double ndPAC = 0;        // normalized direct PAC over the window; 0 when not significant (p 0.05)
 };
 
 // scipy.signal.firwin(n, cutoff, window="hamming") low-pass, cutoff as a fraction of Nyquist.

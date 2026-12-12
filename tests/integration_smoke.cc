@@ -300,6 +300,14 @@ int main(int argc, char** argv) try {
         so=capture("-slow-step");
         require(magentaAt(so,611,209), "slow-wave bar along the row top");
         require(orangeAt(so,821,657), "the spindle on the wave's up-state keeps its bottom bar");
+        // Its sigma peak (25.40 s, x 774, in the spindle) is marked by a white tick from the row top.
+        {
+            auto whiteAt=[&](int x,int y){ auto p=&so[(y*1280+x)*4]; return p[0]>215 && p[1]>215 && p[2]>215; };
+            bool tick=false, elsewhere=false;
+            for(int x=771;x<=777;++x) tick=tick||whiteAt(x,213);
+            for(int x=700;x<=760;++x) elsewhere=elsewhere||whiteAt(x,213);
+            require(tick && !elsewhere, "a tick marks the wave's sigma peak");
+        }
         // Alt+P goes back to the 5.46-6.70 s wave: first frame (6.08 - 5) * 250 = 270.
         altKey(KeyCode::P);
         require(std::abs(double(frameNow())-270)<=3, "Alt+P goes back one slow oscillation");

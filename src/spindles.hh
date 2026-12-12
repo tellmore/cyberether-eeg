@@ -17,6 +17,7 @@
 #include "events.hh"
 #include "fft.hh"
 #include "montage.hh"
+#include "coupling.hh"
 #include "slowwaves.hh"
 #include <algorithm>
 #include <atomic>
@@ -278,6 +279,8 @@ struct SlowWaveCandidate {
     uint64_t first = 0, length = 0;
     uint64_t negPeak = 0, mid = 0, posPeak = 0;
     SlowWave wave;
+    uint64_t sigmaPeak = 0;   // recording frame of wave.sigmaPeak, when wave.coupling
+    bool withSpindle = false; // a spindle on the same row overlaps ±1 s around the negative peak
 };
 
 // Candidates (spindles or slow waves) that overlap in time on any rows form one group, so an event
@@ -482,12 +485,23 @@ class SleepEventJob {
             std::vector<SpindleCandidate> all;
             std::vector<SlowWaveCandidate> slow;
             for (size_t r = 0; r < rows.size() && !cancel; ++r) {
-                for (const auto &sp : detectSpindles(night[r], analysis, spindleMask, settings)) {
+                const auto rowSpindles = detectSpindles(night[r], analysis, spindleMask, settings);
+                for (const auto &sp : rowSpindles) {
                     all.push_back({rows[r].display, uint64_t(sp.first) * q, uint64_t(sp.last - sp.first + 1) * q, sp});
                 }
-                for (const auto &w : detectSlowWaves(night[r], analysis, waveMask, waveSettings)) {
-                    slow.push_back({rows[r].display, uint64_t(w.start) * q, uint64_t(w.end - w.start) * q,
-                                    uint64_t(w.negPeak) * q, uint64_t(w.mid) * q, uint64_t(w.posPeak) * q, w});
+                std::vector<double> filtered;
+                auto rowWaves = detectSlowWaves(night[r], analysis, waveMask, waveSettings, &filtered);
+                coupleSlowWaves(night[r], filtered, analysis, rowWaves);
+                const double window = std::round(CouplingSettings{}.windowS * analysis);
+                for (const auto &w : rowWaves) {
+                    SlowWaveCandidate c{rows[r].display, uint64_t(w.start) * q, uint64_t(w.end - w.start) * q,
+                                        uint64_t(w.negPeak) * q, uint64_t(w.mid) * q, uint64_t(w.posPeak) * q, w};
+                    c.sigmaPeak = uint64_t(w.sigmaPeak) * q;
+                    for (const auto &sp : rowSpindles) {
+                        c.withSpindle |= double(sp.first) <= double(w.negPeak) + window &&
+                                         double(sp.last) >= double(w.negPeak) - window;
+                    }
+                    slow.push_back(c);
                 }
                 fraction = 0.9 + 0.1 * double(r + 1) / double(rows.size());
             }
