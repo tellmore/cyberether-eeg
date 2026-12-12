@@ -88,6 +88,12 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
                 "correlation and RMS in 12–15 Hz). The whole recording is searched in the background, only "
                 "N1–N3 when it has stage markers. Candidates are not expert-scored spindles.",
                 {{"type", "bool"}}));
+            JST_CHECK(defineInterfaceConfig(
+                "slowWaves", "Slow oscillations",
+                "Mark slow oscillations on EEG rows (YASA's slow-wave detector: 0.3–1.5 Hz waves of "
+                "75–350 µV peak to peak). Searched with the spindle candidates, only N2–N3 when the "
+                "recording has stage markers. Alt+N and Alt+P step through them.",
+                {{"type", "bool"}}));
         }
         if (candidate()->display == "waterfall") {
             JST_CHECK(defineInterfaceConfig("allChannels", "All-channel grid",

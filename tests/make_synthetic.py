@@ -45,6 +45,8 @@ with (dest/'synthetic.eeg').open('wb') as f:
         f.write(struct.pack('<4f',*(100*math.sin(2*math.pi*hz*i/1000) for hz in (10,15,20,5))))
 # Spindle fixture: noise (SD 8 uV, fixed seed), a 1 Hz delta wave (30 uV) and 30 uV spindles with
 # 0.3 s cosine tapers, plus one marker at 30 s. The plugin's detector finds exactly these four.
+# Slow oscillations: one 0.8 Hz cycle of 100 uV, trough first, at 5.5, 24.0 (its up-state reaching into the
+# 25.1 s spindle) and 44.5 s; the slow-wave detector finds exactly these three.
 (dest/'synthetic-spindles.vhdr').write_text('''Brain Vision Data Exchange Header File Version 1.0
 [Common Infos]
 Codepage=UTF-8
@@ -70,6 +72,9 @@ with (dest/'synthetic-spindles.eeg').open('wb') as f:
     for i in range(60*250):
         t=i/250
         v=rng.gauss(0,8)+30*math.sin(2*math.pi*t)
+        for start in (5.5,24.0,44.5):
+            if start<=t<start+1.25:
+                v-=100*math.sin(2*math.pi*0.8*(t-start))
         for onset in (12.3,25.1,38.4,51.0):
             if onset<=t<onset+1.2:
                 edge=min(t-onset,onset+1.2-t)/1.2

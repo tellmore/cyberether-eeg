@@ -341,8 +341,9 @@ inline uint64_t spindleBinFrames(uint64_t frames, double rate) {
     return bin;
 }
 
-// Groups whose centre falls in each bin, and the frames of the bin that were searched: N1-N3 when
-// there are stage spans (as in SpindleJob), otherwise the whole bin. The last bin may be partial.
+// Groups whose centre falls in each bin, and the frames of the bin that were searched: N1-N3 (or N2-N3
+// without N1, as for slow waves) when there are stage spans, otherwise the whole bin, as in
+// SleepEventJob. The last bin may be partial.
 struct SpindleBin {
     size_t count = 0;
     uint64_t searched = 0;
@@ -351,14 +352,14 @@ struct SpindleBin {
 
 inline std::vector<SpindleBin> spindleDensity(const std::vector<SpindleGroup> &groups,
                                               const std::vector<StageSpan> &stages, uint64_t frames,
-                                              uint64_t binFrames) {
+                                              uint64_t binFrames, bool withN1 = true) {
     if (!frames || !binFrames) return {};
     std::vector<SpindleBin> bins((frames + binFrames - 1) / binFrames);
     if (stages.empty()) {
         for (size_t i = 0; i < bins.size(); ++i) bins[i].searched = std::min(frames, (i + 1) * binFrames) - i * binFrames;
     } else {
         for (const auto &span : stages) {
-            if (span.stage != Stage::N1 && span.stage != Stage::N2 && span.stage != Stage::N3) continue;
+            if (span.stage != Stage::N2 && span.stage != Stage::N3 && !(withN1 && span.stage == Stage::N1)) continue;
             const uint64_t a = std::min(span.start, frames), b = std::min(span.start + span.length, frames);
             for (uint64_t at = a; at < b;) {
                 const size_t i = size_t(at / binFrames);
