@@ -1,8 +1,10 @@
-// Runs the trace view's background spindle and slow-wave search (src/spindles.hh, src/slowwaves.hh) on
-// one recording and writes the spindle candidates as CSV (Start, End, Duration in seconds, plus
-// Frequency, Amplitude and RelPower), or with --slow-waves the slow waves in YASA's sw_detect columns
-// (Start, NegPeak, MidCrossing, PosPeak, End, Duration, ValNegPeak, ValPosPeak, PTP, Slope, Frequency),
-// for tools/score_dreams.py --csv. No CyberEther needed.
+// Runs the trace view's background spindle and slow-wave search (src/spindles.hh, src/slowwaves.hh,
+// src/coupling.hh) on one recording and writes the spindle candidates as CSV (Start, End, Duration in
+// seconds, plus Frequency, Amplitude and RelPower), or with --slow-waves the slow waves in YASA's
+// sw_detect(coupling=True) columns (Start, NegPeak, MidCrossing, PosPeak, End, Duration, ValNegPeak,
+// ValPosPeak, PTP, Slope, Frequency, SigmaPeak, PhaseAtSigmaPeak, ndPAC) plus Spindle, 1 when a
+// detected spindle on the channel overlaps the ±1 s coupling window around the negative peak; for
+// tools/score_dreams.py --csv. No CyberEther needed.
 //   spindle_detect RECORDING.vhdr OUT.csv [--channel EXPR] [--stages] [--slow-waves]
 // EXPR is one row of the Channels syntax (default: the first channel). --stages searches only N1-N3
 // for spindles and N2-N3 for slow waves, from the recording's stage markers, as the viewer does when
@@ -71,13 +73,21 @@ int main(int argc, char **argv) try {
     if (slow) {
         const auto waves = job.slowWaves();
         const double rate = recording.rate;
-        csv << "Start,NegPeak,MidCrossing,PosPeak,End,Duration,ValNegPeak,ValPosPeak,PTP,Slope,Frequency\n";
+        csv << "Start,NegPeak,MidCrossing,PosPeak,End,Duration,ValNegPeak,ValPosPeak,PTP,Slope,Frequency,SigmaPeak,"
+               "PhaseAtSigmaPeak,ndPAC,Spindle\n";
         for (const auto &c : waves) {
-            char line[240];
-            std::snprintf(line, sizeof line, "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.4f\n", c.first / rate,
+            char line[320];
+            std::snprintf(line, sizeof line, "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.4f,", c.first / rate,
                           c.negPeak / rate, c.mid / rate, c.posPeak / rate, (c.first + c.length) / rate, c.length / rate,
                           c.wave.negUV, c.wave.posUV, c.wave.ptpUV, c.wave.slope, c.wave.frequencyHz);
             csv << line;
+            if (c.wave.coupling) {
+                std::snprintf(line, sizeof line, "%.4f,%.6f,%.6f,", c.sigmaPeak / rate, c.wave.phase, c.wave.ndPAC);
+                csv << line;
+            } else {
+                csv << ",,,";
+            }
+            csv << (c.withSpindle ? 1 : 0) << '\n';
         }
         std::cout << waves.size() << " slow waves on " << rows[0].label << " in " << recording.frames / rate << " s at "
                   << job.analysisRate() << " Hz" << (staged ? ", N2-N3 only" : "") << " (" << ms << " ms)\n";

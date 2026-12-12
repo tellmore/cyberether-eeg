@@ -45,7 +45,8 @@ inline const std::vector<std::string> &reviewColumns() {
     static const std::vector<std::string> columns{
         "Kind",     "Row",         "Status",      "Start",   "End",        "Duration",   "Stage",
         "Frequency", "Amplitude",  "RelPower",    "NegPeak", "MidCrossing", "PosPeak",   "ValNegPeak",
-        "ValPosPeak", "PTP",       "Slope",       "StartFrame", "LengthFrames"};
+        "ValPosPeak", "PTP",       "Slope",       "SigmaPeak", "PhaseAtSigmaPeak", "ndPAC", "Spindle",
+        "StartFrame", "LengthFrames"};
     return columns;
 }
 
