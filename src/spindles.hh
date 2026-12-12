@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -270,6 +271,52 @@ struct SpindleCandidate {
     uint64_t first = 0, length = 0;
     Spindle spindle;
 };
+
+// Candidates that overlap in time on any rows form one group, so a spindle seen on C3 and C4 is
+// one step. Frames are of the recording; last is excluded.
+struct SpindleGroup {
+    uint64_t first = 0, last = 0;
+    double centre() const { return 0.5 * double(first + last); }
+};
+
+inline std::vector<SpindleGroup> groupSpindles(std::vector<SpindleCandidate> candidates) {
+    std::sort(candidates.begin(), candidates.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    std::vector<SpindleGroup> groups;
+    for (const auto &c : candidates) {
+        if (!groups.empty() && c.first < groups.back().last) {
+            groups.back().last = std::max(groups.back().last, c.first + c.length);
+        } else {
+            groups.push_back({c.first, c.first + c.length});
+        }
+    }
+    return groups;
+}
+
+// Whether a group shows in the window [first, first + length).
+inline bool spindleGroupVisible(const SpindleGroup &g, uint64_t first, uint64_t length) {
+    return g.first < first + length && g.last > first;
+}
+
+// The group to step to. From a current group still in view, the one after or before it; otherwise
+// the first group whose centre lies after (or before) the window's centre. None past either end.
+inline std::optional<size_t> stepSpindleGroup(const std::vector<SpindleGroup> &groups, std::optional<size_t> current,
+                                              uint64_t first, uint64_t length, bool forward) {
+    if (current && *current < groups.size() && spindleGroupVisible(groups[*current], first, length)) {
+        if (forward) return *current + 1 < groups.size() ? std::optional<size_t>(*current + 1) : std::nullopt;
+        return *current > 0 ? std::optional<size_t>(*current - 1) : std::nullopt;
+    }
+    const double centre = double(first) + 0.5 * double(length);
+    if (forward) {
+        for (size_t i = 0; i < groups.size(); ++i) {
+            if (groups[i].centre() > centre) return i;
+        }
+    } else {
+        for (size_t i = groups.size(); i-- > 0;) {
+            if (groups[i].centre() < centre) return i;
+        }
+    }
+    return std::nullopt;
+}
 
 // Reads the whole recording once in the background, keeps each row downsampled to about 100 Hz,
 // then detects candidates in every row. With stage spans, only N1-N3 samples are searched.

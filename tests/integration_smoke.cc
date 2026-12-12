@@ -242,6 +242,27 @@ int main(int argc, char** argv) try {
         auto orange=[&](int x){ auto p=&sp[(657*1280+x)*4]; return p[0]>200 && p[1]>100 && p[1]<170 && p[2]<100; };
         require(orange(420), "spindle candidate bar under the 12.3 s spindle");
         require(!orange(800) && !orange(1150), "no candidate bars away from it");
+        // Shift+N/P centre each spindle in turn (window 10 s, so its centre is frame first+1250; the
+        // detected spans start near each planted onset and last about 1.2 s). The stepped-to group
+        // gets an orange outline along the row top (y 136) at the window centre (x 667).
+        auto top=[&](const std::vector<U8>& img){ auto p=&img[(136*1280+667)*4]; return p[0]>200 && p[1]>100 && p[1]<170 && p[2]<100; };
+        auto shiftKey=[&](KeyCode k){ surface->pushInputEvent(KeyEvent{.type=KeyEventType::Press,.key=k,.modifiers={.shift=true}});
+            for(int i=0;i<3;++i){ ok(instance->present(),"present key"); compute(); } };
+        auto centredOn=[&](double onset){ return std::abs(double(frameNow())+1250-250*(onset+.6))<75; };
+        require(!top(sp), "no outline before stepping");
+        ok(graph->blockReconfigure("recording", {{"startSeconds",F64{0}}}), "seek start for spindle steps");
+        compute();
+        for(double onset: {12.3,25.1,38.4}){
+            shiftKey(KeyCode::N);
+            require(centredOn(onset), "Shift+N centres the next spindle");
+        }
+        require(top(capture("-spindle-step")), "the stepped-to spindle is outlined");
+        shiftKey(KeyCode::P);
+        require(centredOn(25.1), "Shift+P goes back one spindle");
+        key(KeyCode::N);
+        require(frameNow()==7000, "plain N still jumps to the 30 s marker, 20% into the window");
+        ok(graph->blockReconfigure("recording", {{"startSeconds",F64{10}}}), "seek back to 10 s");
+        compute();
         ok(graph->blockReconfigure("traces", {{"spindles",false}}), "spindles off");
         sp=capture("-spindles-off");
         require(!orange(420), "spindles off hides the candidates");
