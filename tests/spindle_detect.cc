@@ -1,6 +1,6 @@
 // Runs the trace view's spindle detector (src/spindles.hh) on one recording and writes the candidates as
 // CSV (Start, End, Duration in seconds, plus Frequency, Amplitude and RelPower), for
-// tools/score_spindles.py --csv. No CyberEther needed.
+// tools/score_dreams.py --csv. No CyberEther needed.
 //   spindle_detect RECORDING.vhdr OUT.csv [--channel EXPR] [--stages]
 // EXPR is one row of the Channels syntax (default: the first channel). --stages searches only N1-N3,
 // from the recording's stage markers, as the viewer does when the recording is scored.
