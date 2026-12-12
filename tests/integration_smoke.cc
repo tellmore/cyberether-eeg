@@ -274,6 +274,38 @@ int main(int argc, char** argv) try {
         require(std::abs(double(frameNow())-8250)<=2, "clicking the density strip centres the window on that time");
         ok(graph->blockReconfigure("recording", {{"startSeconds",F64{10}}}), "seek back to 10 s");
         compute();
+        // Slow oscillations (planted at 5.5, 24.0 and 44.5 s; detected 5.46-6.70, 23.51-25.45 and
+        // 44.46-45.70 s). With spindles also on, the slow-wave strip spans y 142..170 under the spindle
+        // strip and the row starts at y 207, with each wave's bar along its top edge (y 208..210).
+        ok(graph->blockReconfigure("traces", {{"slowWaves",true}}), "slow waves on");
+        for(int i=0;i<10;++i){ ok(instance->present(),"present slow waves"); std::this_thread::sleep_for(std::chrono::milliseconds(25)); }
+        auto magentaAt=[&](const std::vector<U8>& img,int x,int y){ auto p=&img[(y*1280+x)*4]; return p[0]>190 && p[1]<130 && p[2]>160; };
+        auto orangeAt=[&](const std::vector<U8>& img,int x,int y){ auto p=&img[(y*1280+x)*4]; return p[0]>200 && p[1]>100 && p[1]<170 && p[2]<100; };
+        auto binX=[&](int i){ return int(84+(i+.5)*1166/6.); };
+        auto so=capture("-slow-waves");
+        require(magentaAt(so,binX(0),165) && magentaAt(so,binX(2),165) && magentaAt(so,binX(4),165),
+                "slow-wave density bars in the three wave bins");
+        require(!magentaAt(so,binX(1),165) && !magentaAt(so,binX(3),165) && !magentaAt(so,binX(5),165),
+                "no slow-wave density bars in the other bins");
+        require(bar(so,1) && bar(so,2), "the spindle strip stays above the slow-wave strip");
+        auto altKey=[&](KeyCode k){ surface->pushInputEvent(KeyEvent{.type=KeyEventType::Press,.key=k,.modifiers={.alt=true}});
+            for(int i=0;i<3;++i){ ok(instance->present(),"present key"); compute(); } };
+        // Alt+N from the 10-20 s window (centre 15 s) centres the 23.51-25.45 s wave: first frame
+        // (24.48 - 5) * 250 = 4870. Its negative half is solid along the row top (24.0 s, x 611) and
+        // the spindle it carries keeps its bar along the bottom (25.8 s, x 821).
+        altKey(KeyCode::N);
+        require(std::abs(double(frameNow())-4870)<=3, "Alt+N centres the next slow oscillation");
+        so=capture("-slow-step");
+        require(magentaAt(so,611,209), "slow-wave bar along the row top");
+        require(orangeAt(so,821,657), "the spindle on the wave's up-state keeps its bottom bar");
+        // Alt+P goes back to the 5.46-6.70 s wave: first frame (6.08 - 5) * 250 = 270.
+        altKey(KeyCode::P);
+        require(std::abs(double(frameNow())-270)<=3, "Alt+P goes back one slow oscillation");
+        ok(graph->blockReconfigure("traces", {{"slowWaves",false}}), "slow waves off");
+        so=capture("-slow-waves-off");
+        require(!magentaAt(so,binX(0),165) && !magentaAt(so,binX(2),165), "slow waves off removes their strip");
+        ok(graph->blockReconfigure("recording", {{"startSeconds",F64{10}}}), "seek back to 10 s again");
+        compute();
         ok(graph->blockReconfigure("traces", {{"spindles",false}}), "spindles off");
         sp=capture("-spindles-off");
         require(!orange(420), "spindles off hides the candidates");
@@ -307,7 +339,7 @@ int main(int argc, char** argv) try {
     require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==10000, "resized overview click centres the window");
     ok(instance->stop(), "stop");
     ok(instance->destroy(), "destroy");
-    std::cout << "PASS: plugin, calibration, traces, event timing, hypnogram, spindle candidates, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
+    std::cout << "PASS: plugin, calibration, traces, event timing, hypnogram, spindle candidates, slow oscillations, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
 #ifdef _WIN32
     // CyberEther 2.0.0 destroys its Vulkan backend in jetstream.dll's DLL shutdown, after the NVIDIA
     // driver has detached, and crashes with 0xC0000005. Everything above has already been torn down

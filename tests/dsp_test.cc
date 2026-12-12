@@ -64,6 +64,21 @@ std::vector<float> spindleSignal(double rate, double seconds, const std::vector<
     }
     return x;
 }
+
+// White noise (SD 8 uV) only: no 1 Hz background, which would sit in the slow-wave band.
+std::vector<float> noiseSignal(double rate, double seconds, unsigned seed = 5) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<double> noise(0, 8);
+    std::vector<float> x(size_t(seconds * rate));
+    for (auto &v : x) v = float(noise(rng));
+    return x;
+}
+// Adds one 0.8 Hz cycle, trough first, at t0 seconds (trough at t0 + 0.3125 s).
+void plantSlowWave(std::vector<float> &x, double rate, double t0, double amplitude) {
+    for (size_t i = size_t(t0 * rate); i < x.size() && i < size_t((t0 + 1.25) * rate); ++i) {
+        x[i] -= float(amplitude * std::sin(2 * std::numbers::pi * 0.8 * (double(i) / rate - t0)));
+    }
+}
 // Planted onsets (s) found within 0.3 s by some candidate, and candidates matching none.
 std::pair<int, int> spindleHits(const std::vector<double> &planted, const std::vector<double> &found) {
     int hits = 0, extra = 0;
@@ -309,6 +324,60 @@ int main(int argc, char **argv) {
         check(bins[2].searched == 0 && bins[2].perMinute(100) == 0, "a W-only bin is unsearched");
         check(spindleDensity(groups, {}, 0, 1000).empty(), "no frames, no bins");
     }
+    std::cout << "Slow waves\n";
+    {
+        const double rate = 100;
+        const auto h = mneBandpass(0.3, 1.5, 0.2, 0.2, rate);
+        auto gain = [&](double hz) {
+            double re = 0, im = 0;
+            for (size_t k = 0; k < h.size(); ++k) {
+                re += h[k] * std::cos(2 * std::numbers::pi * hz * double(k) / rate);
+                im -= h[k] * std::sin(2 * std::numbers::pi * hz * double(k) / rate);
+            }
+            return std::hypot(re, im);
+        };
+        check(h.size() == 1651 && near(gain(0.8), 1, 0.01) && near(gain(0.2), 0.5, 0.02) && near(gain(1.6), 0.5, 0.02) &&
+                  gain(0.05) < 0.01 && gain(3) < 0.01,
+              "MNE's 0.3-1.5 Hz FIR: 16.5 s, -6 dB at 0.2 and 1.6 Hz");
+        std::vector<double> mix(size_t(120 * rate));
+        for (size_t i = 0; i < mix.size(); ++i) {
+            const double t = double(i) / rate;
+            mix[i] = std::sin(2 * std::numbers::pi * 0.8 * t) + std::sin(2 * std::numbers::pi * 5 * t);
+        }
+        const auto y = firZeroPhase(mix, h);
+        double worst = 0;
+        for (size_t i = size_t(30 * rate); i < size_t(90 * rate); ++i) {
+            worst = std::max(worst, std::abs(y[i] - std::sin(2 * std::numbers::pi * 0.8 * double(i) / rate)));
+        }
+        check(worst < 0.02, "zero-phase filtering keeps 0.8 Hz in place and removes 5 Hz");
+
+        std::vector<double> planted;
+        for (int k = 0; k < 12; ++k) planted.push_back(15.3 + 47.1 * k);
+        auto x = noiseSignal(rate, 600);
+        for (double t : planted) plantSlowWave(x, rate, t, 75);
+        const auto waves = detectSlowWaves(x, rate);
+        int hits = 0;
+        bool shaped = true;
+        for (const auto &w : waves) {
+            const double trough = double(w.negPeak) / rate;
+            hits += std::any_of(planted.begin(), planted.end(), [&](double t) { return std::abs(trough - (t + 0.3125)) < 0.15; });
+            shaped = shaped && w.start < w.negPeak && w.negPeak < w.mid && w.mid < w.posPeak && w.posPeak < w.end &&
+                     w.negUV <= -40 && w.ptpUV > 75 && w.frequencyHz > 0.4 && w.frequencyHz < 2.5;
+        }
+        check(hits == 12 && waves.size() == 12 && shaped,
+              "finds each planted slow wave at its trough (" + std::to_string(hits) + "/12, " +
+                  std::to_string(waves.size()) + " found)");
+        auto small = noiseSignal(rate, 600);
+        for (double t : planted) plantSlowWave(small, rate, t, 20);
+        check(detectSlowWaves(small, rate).empty(), "waves under 75 uV peak to peak are ignored");
+        std::vector<uint8_t> mask(x.size(), 0);
+        std::fill(mask.begin(), mask.begin() + mask.size() / 2, 1);
+        const auto half = detectSlowWaves(x, rate, mask);
+        // Troughs before 300 s: the planted waves at 15.3 ... 297.9 s, seven of them.
+        check(half.size() == 7 && std::all_of(half.begin(), half.end(), [&](const auto &w) { return w.negPeak < mask.size() / 2; }),
+              "only waves with masked peaks count");
+        check(detectSlowWaves(std::vector<float>(size_t(600 * rate), 0.0f), rate).empty(), "a flat signal is skipped");
+    }
     std::cout << "Spindle job (whole-recording pass)\n";
     try {
         // 500 Hz, two channels: spindles plus a 120 Hz hum on the first (it would alias to 20 Hz
@@ -316,6 +385,11 @@ int main(int argc, char **argv) {
         const double rate = 500, seconds = 300;
         std::vector<double> planted{12.4, 33.1, 59.6, 91.2, 130.7, 171.5, 205.2, 244.8, 281.3};
         auto first = spindleSignal(rate, seconds, planted, true);
+        // Slow waves away from the spindles, one at the 120 s chunk edge: 100 uV, planted at .4-.6 s past
+        // the second so their troughs fall in the fixture's 1 Hz background troughs (out of phase it can
+        // distort a wave beyond the duration limits).
+        const std::vector<double> slowAt{22.5, 73.5, 119.6, 151.5, 190.4, 262.5};
+        for (double t : slowAt) plantSlowWave(first, rate, t, 100);
         std::mt19937 rng(11);
         std::normal_distribution<double> noise(0, 8);
         auto dir = std::filesystem::temp_directory_path() / "eeg-reader-test";
@@ -338,12 +412,12 @@ int main(int argc, char **argv) {
         RowSpec cz;
         cz.label = "Cz";
         cz.terms = {{0, 1.0}};
-        SpindleJob job((dir / "spindles.vhdr").string(), {{3, cz}}, {}, {});
+        SleepEventJob job((dir / "spindles.vhdr").string(), {{3, cz}}, {}, {});
         for (int i = 0; i < 600 && !job.finished(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
         check(job.finished() && job.error().empty() && job.analysisRate() == 100, "job finishes at 100 Hz: " + job.error());
         std::vector<double> onsets;
         bool rows = true;
-        for (const auto &c : job.results()) {
+        for (const auto &c : job.spindles()) {
             onsets.push_back(c.first / rate);
             rows = rows && c.display == 3 && c.length > rate / 2;
         }
@@ -351,14 +425,33 @@ int main(int argc, char **argv) {
         check(hits == int(planted.size()) && extra == 0 && rows,
               "job finds every planted spindle in recording frames on its row (" + std::to_string(hits) + "/" +
                   std::to_string(planted.size()) + ", " + std::to_string(extra) + " extra)");
+        const auto slow = job.slowWaves();
+        int found = 0;
+        bool framed = true;
+        for (const auto &w : slow) {
+            found += std::any_of(slowAt.begin(), slowAt.end(), [&](double t) { return std::abs(w.negPeak / rate - (t + 0.3125)) < 0.15; });
+            framed = framed && w.display == 3 && w.first < w.negPeak && w.negPeak < w.mid && w.mid < w.posPeak &&
+                     w.posPeak < w.first + w.length;
+        }
+        check(found == int(slowAt.size()) && slow.size() == slowAt.size() && framed,
+              "job finds every planted slow wave in recording frames (" + std::to_string(found) + "/" +
+                  std::to_string(slowAt.size()) + ", " + std::to_string(slow.size()) + " found)");
         // Only N2 from 100 to 200 s is searched when stages are given.
-        SpindleJob staged((dir / "spindles.vhdr").string(), {{0, cz}}, {},
+        SleepEventJob staged((dir / "spindles.vhdr").string(), {{0, cz}}, {},
                           {{0, 50000, Stage::W}, {50000, 50000, Stage::N2}, {100000, 50000, Stage::R}});
         for (int i = 0; i < 600 && !staged.finished(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        const auto inN2 = staged.results();
+        const auto inN2 = staged.spindles();
         check(staged.staged() && !inN2.empty() && std::all_of(inN2.begin(), inN2.end(), [&](const auto &c) {
                   return c.first >= 50000 && c.first < 100000;
               }), "with stages, only N1-N3 is searched");
+        const auto slowN2 = staged.slowWaves();
+        check(slowN2.size() == 3 && std::all_of(slowN2.begin(), slowN2.end(), [&](const auto &w) {
+                  return w.negPeak >= 50000 && w.negPeak < 100000;
+              }), "with stages, slow waves come only from N2-N3 (" + std::to_string(slowN2.size()) + " found)");
+        // N1 is searched for spindles but not for slow waves.
+        SleepEventJob light((dir / "spindles.vhdr").string(), {{0, cz}}, {}, {{0, 150000, Stage::N1}});
+        for (int i = 0; i < 600 && !light.finished(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        check(!light.spindles().empty() && light.slowWaves().empty(), "N1 has spindle candidates but no slow waves");
     } catch (const std::exception &e) {
         check(false, std::string("spindle job: ") + e.what());
     }

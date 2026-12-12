@@ -17,6 +17,7 @@
 #include "events.hh"
 #include "fft.hh"
 #include "montage.hh"
+#include "slowwaves.hh"
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -271,15 +272,22 @@ struct SpindleCandidate {
     uint64_t first = 0, length = 0;
     Spindle spindle;
 };
+// A slow wave in recording frames (start to closing zero crossing), on display row `display`.
+struct SlowWaveCandidate {
+    size_t display = 0;
+    uint64_t first = 0, length = 0;
+    uint64_t negPeak = 0, mid = 0, posPeak = 0;
+    SlowWave wave;
+};
 
-// Candidates that overlap in time on any rows form one group, so a spindle seen on C3 and C4 is
-// one step. Frames are of the recording; last is excluded.
+// Candidates (spindles or slow waves) that overlap in time on any rows form one group, so an event
+// seen on C3 and C4 is one step. Frames are of the recording; last is excluded.
 struct SpindleGroup {
     uint64_t first = 0, last = 0;
     double centre() const { return 0.5 * double(first + last); }
 };
 
-inline std::vector<SpindleGroup> groupSpindles(std::vector<SpindleCandidate> candidates) {
+template <typename Candidate> std::vector<SpindleGroup> groupEvents(std::vector<Candidate> candidates) {
     std::sort(candidates.begin(), candidates.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
     std::vector<SpindleGroup> groups;
     for (const auto &c : candidates) {
@@ -290,6 +298,10 @@ inline std::vector<SpindleGroup> groupSpindles(std::vector<SpindleCandidate> can
         }
     }
     return groups;
+}
+
+inline std::vector<SpindleGroup> groupSpindles(std::vector<SpindleCandidate> candidates) {
+    return groupEvents(std::move(candidates));
 }
 
 // Whether a group shows in the window [first, first + length).
@@ -329,8 +341,9 @@ inline uint64_t spindleBinFrames(uint64_t frames, double rate) {
     return bin;
 }
 
-// Groups whose centre falls in each bin, and the frames of the bin that were searched: N1-N3 when
-// there are stage spans (as in SpindleJob), otherwise the whole bin. The last bin may be partial.
+// Groups whose centre falls in each bin, and the frames of the bin that were searched: N1-N3 (or N2-N3
+// without N1, as for slow waves) when there are stage spans, otherwise the whole bin, as in
+// SleepEventJob. The last bin may be partial.
 struct SpindleBin {
     size_t count = 0;
     uint64_t searched = 0;
@@ -339,14 +352,14 @@ struct SpindleBin {
 
 inline std::vector<SpindleBin> spindleDensity(const std::vector<SpindleGroup> &groups,
                                               const std::vector<StageSpan> &stages, uint64_t frames,
-                                              uint64_t binFrames) {
+                                              uint64_t binFrames, bool withN1 = true) {
     if (!frames || !binFrames) return {};
     std::vector<SpindleBin> bins((frames + binFrames - 1) / binFrames);
     if (stages.empty()) {
         for (size_t i = 0; i < bins.size(); ++i) bins[i].searched = std::min(frames, (i + 1) * binFrames) - i * binFrames;
     } else {
         for (const auto &span : stages) {
-            if (span.stage != Stage::N1 && span.stage != Stage::N2 && span.stage != Stage::N3) continue;
+            if (span.stage != Stage::N2 && span.stage != Stage::N3 && !(withN1 && span.stage == Stage::N1)) continue;
             const uint64_t a = std::min(span.start, frames), b = std::min(span.start + span.length, frames);
             for (uint64_t at = a; at < b;) {
                 const size_t i = size_t(at / binFrames);
@@ -364,18 +377,18 @@ inline std::vector<SpindleBin> spindleDensity(const std::vector<SpindleGroup> &g
 }
 
 // Reads the whole recording once in the background, keeps each row downsampled to about 100 Hz,
-// then detects candidates in every row. With stage spans, only N1-N3 samples are searched.
-class SpindleJob {
+// then detects spindle candidates and slow waves in every row.
+class SleepEventJob {
   public:
-    SpindleJob(std::string path, std::vector<SpindleRow> rows, std::vector<size_t> averaged,
-               std::vector<StageSpan> stages, SpindleSettings settings = {})
+    SleepEventJob(std::string path, std::vector<SpindleRow> rows, std::vector<size_t> averaged,
+                  std::vector<StageSpan> stages, SpindleSettings settings = {}, SlowWaveSettings waveSettings = {})
         : path(std::move(path)), rows(std::move(rows)), averaged(std::move(averaged)), stages(std::move(stages)),
-          settings(settings) {
+          settings(settings), waveSettings(waveSettings) {
         worker = std::thread([this] { run(); });
     }
-    SpindleJob(const SpindleJob &) = delete;
-    SpindleJob &operator=(const SpindleJob &) = delete;
-    ~SpindleJob() {
+    SleepEventJob(const SleepEventJob &) = delete;
+    SleepEventJob &operator=(const SleepEventJob &) = delete;
+    ~SleepEventJob() {
         cancel = true;
         if (worker.joinable()) worker.join();
     }
@@ -388,10 +401,15 @@ class SpindleJob {
         std::lock_guard lock(mutex);
         return failure;
     }
-    // Candidates sorted by onset; complete once finished().
-    std::vector<SpindleCandidate> results() const {
+    // Candidates sorted by onset; complete once finished(). Spindles are searched in N1-N3 and slow
+    // waves in N2-N3 when there are stage spans (YASA's defaults), otherwise everywhere.
+    std::vector<SpindleCandidate> spindles() const {
         std::lock_guard lock(mutex);
         return found;
+    }
+    std::vector<SlowWaveCandidate> slowWaves() const {
+        std::lock_guard lock(mutex);
+        return waves;
     }
 
   private:
@@ -448,26 +466,36 @@ class SpindleJob {
                 return;
             }
             const double analysis = rate / double(q);
-            std::vector<uint8_t> mask;
-            if (!stages.empty()) {
+            auto stageMask = [&](bool withN1) {
+                std::vector<uint8_t> mask;
+                if (stages.empty()) return mask;
                 const size_t n = night.empty() ? 0 : night.front().size();
                 mask.assign(n, 0);
                 for (const auto &span : stages) {
-                    if (span.stage != Stage::N1 && span.stage != Stage::N2 && span.stage != Stage::N3) continue;
+                    if (span.stage != Stage::N2 && span.stage != Stage::N3 && !(withN1 && span.stage == Stage::N1)) continue;
                     const size_t a = size_t((span.start + q - 1) / q), b = size_t(std::min<uint64_t>((span.start + span.length + q - 1) / q, n));
                     for (size_t i = a; i < b; ++i) mask[i] = 1;
                 }
-            }
+                return mask;
+            };
+            const auto spindleMask = stageMask(true), waveMask = stageMask(false);
             std::vector<SpindleCandidate> all;
+            std::vector<SlowWaveCandidate> slow;
             for (size_t r = 0; r < rows.size() && !cancel; ++r) {
-                for (const auto &sp : detectSpindles(night[r], analysis, mask, settings)) {
+                for (const auto &sp : detectSpindles(night[r], analysis, spindleMask, settings)) {
                     all.push_back({rows[r].display, uint64_t(sp.first) * q, uint64_t(sp.last - sp.first + 1) * q, sp});
+                }
+                for (const auto &w : detectSlowWaves(night[r], analysis, waveMask, waveSettings)) {
+                    slow.push_back({rows[r].display, uint64_t(w.start) * q, uint64_t(w.end - w.start) * q,
+                                    uint64_t(w.negPeak) * q, uint64_t(w.mid) * q, uint64_t(w.posPeak) * q, w});
                 }
                 fraction = 0.9 + 0.1 * double(r + 1) / double(rows.size());
             }
             std::sort(all.begin(), all.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+            std::sort(slow.begin(), slow.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
             std::lock_guard lock(mutex);
             found = std::move(all);
+            waves = std::move(slow);
         } catch (const std::exception &e) {
             std::lock_guard lock(mutex);
             failure = e.what();
@@ -481,11 +509,13 @@ class SpindleJob {
     std::vector<size_t> averaged;
     std::vector<StageSpan> stages;
     SpindleSettings settings;
+    SlowWaveSettings waveSettings;
     std::thread worker;
     std::atomic<bool> cancel{false}, complete{false};
     std::atomic<double> fraction{0.0}, downsampled{0.0};
     mutable std::mutex mutex;
     std::vector<SpindleCandidate> found;
+    std::vector<SlowWaveCandidate> waves;
     std::string failure;
 };
 } // namespace EEG
