@@ -250,6 +250,40 @@ int main(int argc, char **argv) {
         check(spindleDecimation(500) == 5 && spindleDecimation(256) == 2 && spindleDecimation(100) == 1 &&
                   spindleDecimation(50) == 1, "downsampling keeps at least 100 Hz");
     }
+    std::cout << "Spindle stepping\n";
+    {
+        auto cand = [](size_t row, uint64_t first, uint64_t length) {
+            SpindleCandidate c;
+            c.display = row;
+            c.first = first;
+            c.length = length;
+            return c;
+        };
+        // Rows 0 and 1: 100-200 and 150-260 overlap; 260-300 only touches; 1000-1100 and 5000-5100 stand alone.
+        const auto groups = groupSpindles({cand(1, 1000, 100), cand(0, 100, 100), cand(1, 150, 110),
+                                           cand(0, 260, 40), cand(0, 5000, 100)});
+        check(groups.size() == 4 && groups[0].first == 100 && groups[0].last == 260 && groups[1].first == 260 &&
+                  groups[1].last == 300 && groups[2].first == 1000 && groups[3].last == 5100,
+              "overlapping candidates on two rows form one group; touching ones do not");
+        check(groupSpindles({}).empty(), "no candidates, no groups");
+        const std::optional<size_t> none;
+        // Window 0-1000 (centre 500): next is the 1000-1100 group, previous the 260-300 one.
+        check(stepSpindleGroup(groups, none, 0, 1000, true) == std::optional<size_t>(2), "next from the window centre");
+        check(stepSpindleGroup(groups, none, 0, 1000, false) == std::optional<size_t>(1),
+              "previous from the window centre");
+        // From a current group in view, step by index even when the window is clamped at the start.
+        check(stepSpindleGroup(groups, std::optional<size_t>(0), 0, 1000, true) == std::optional<size_t>(1),
+              "next from the current group");
+        check(stepSpindleGroup(groups, std::optional<size_t>(2), 550, 1000, false) == std::optional<size_t>(1),
+              "previous from the current group");
+        // A current group out of view is ignored: from window 4000-5000 (centre 4500) next is group 3.
+        check(stepSpindleGroup(groups, std::optional<size_t>(0), 4000, 1000, true) == std::optional<size_t>(3),
+              "a current group out of view falls back to the window centre");
+        check(!stepSpindleGroup(groups, std::optional<size_t>(3), 4550, 1000, true) &&
+                  !stepSpindleGroup(groups, std::optional<size_t>(0), 0, 1000, false) &&
+                  !stepSpindleGroup(groups, none, 6000, 1000, true) && !stepSpindleGroup({}, none, 0, 1000, true),
+              "no step past either end or without groups");
+    }
     std::cout << "Spindle job (whole-recording pass)\n";
     try {
         // 500 Hz, two channels: spindles plus a 120 Hz hum on the first (it would alias to 20 Hz

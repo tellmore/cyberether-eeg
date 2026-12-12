@@ -105,6 +105,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     std::string spindleKey;
     std::vector<EEG::SpindleCandidate> spindleFound; // copied once the job finishes
     bool spindleCollected = false;
+    std::vector<EEG::SpindleGroup> spindleGroups;   // overlapping candidates across rows, in time order
+    std::optional<size_t> spindleCurrent;           // group last stepped to with Shift+N/P
     int spindlePercent = -1;                        // progress last drawn
     std::vector<U64> positions, lengths, eventChannels;
     std::vector<size_t> selected, averaged; // channels read by rows; channels in the common average
@@ -368,13 +370,25 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
     }
 
-    // N/P: events. Left/Right and PageUp/PageDown: one window (one epoch when paging).
-    // Home/End: first and last page.
-    void handleKey(KeyCode key) {
+    // Centre the next/previous group of spindle candidates in the window.
+    void jumpToSpindle(bool forward) {
+        if (!showSpindles() || !spindleCollected) {
+            return;
+        }
+        const U64 first = attribute<U64>(input, "eegFirstFrame"), stride = input.shape()[1];
+        if (auto next = EEG::stepSpindleGroup(spindleGroups, spindleCurrent, first, stride, forward)) {
+            spindleCurrent = next;
+            requestSeek((spindleGroups[*next].centre() - 0.5 * double(stride)) / rate);
+        }
+    }
+
+    // N/P: events; Shift+N/P: spindle candidates. Left/Right and PageUp/PageDown: one window (one
+    // epoch when paging). Home/End: first and last page.
+    void handleKey(KeyCode key, bool shift) {
         const U64 first = attribute<U64>(input, "eegFirstFrame"), stride = input.shape()[1];
         switch (key) {
-        case KeyCode::N: jumpToEvent(true); break;
-        case KeyCode::P: jumpToEvent(false); break;
+        case KeyCode::N: shift ? jumpToSpindle(true) : jumpToEvent(true); break;
+        case KeyCode::P: shift ? jumpToSpindle(false) : jumpToEvent(false); break;
         case KeyCode::RightArrow:
         case KeyCode::PageDown:
             if (first + stride < frames) requestSeek(double(first + stride) / rate);
@@ -735,7 +749,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
         for (const auto &event : surfaceConsumeInputEvents()) {
             if (auto key = std::get_if<KeyEvent>(&event); key && key->type == KeyEventType::Press) {
-                handleKey(key->key);
+                handleKey(key->key, key->modifiers.shift);
             }
             if (auto click = SurfaceMouseEvent(event); click && click->type == MouseEventType::Click &&
                                                        click->button == MouseButton::Left) {
@@ -1120,6 +1134,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         if (key != spindleKey || !spindleJob) {
             spindleJob.reset();
             spindleFound.clear();
+            spindleGroups.clear();
+            spindleCurrent.reset();
             spindleCollected = false;
             spindlePercent = -1;
             spindleKey = key;
@@ -1129,21 +1145,32 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
         if (spindleJob && !spindleCollected && spindleJob->finished()) {
             spindleFound = spindleJob->results();
+            spindleGroups = EEG::groupSpindles(spindleFound);
             spindleCollected = true;
         }
     }
-    // Candidates as shaded spans on their own row, with a bar along the row's lower edge.
+    // The group last stepped to, while it is in the window.
+    const EEG::SpindleGroup *currentSpindleGroup(U64 first, U64 valid) const {
+        if (!spindleCurrent || *spindleCurrent >= spindleGroups.size()) return nullptr;
+        const auto &g = spindleGroups[*spindleCurrent];
+        return EEG::spindleGroupVisible(g, first, valid) ? &g : nullptr;
+    }
+    // Candidates as shaded spans on their own row, with a bar along the row's lower edge. Those in
+    // the group last stepped to are shaded more strongly and outlined.
     void drawSpindles(U64 first, U64 valid, U64 stride, double rowHeight) {
         auto ctx = context.get();
         const auto &c = spindleColor;
+        const auto *current = currentSpindleGroup(first, valid);
         for (const auto &sp : spindleFound) {
             if (sp.display >= rows.size() || sp.first >= first + valid || sp.first + sp.length <= first) continue;
             const double x0 = left + double(std::max(first, sp.first) - first) * (right - left) / stride;
             const double x1 = left + double(std::min(first + valid, sp.first + sp.length) - first) * (right - left) / stride;
             const double y0 = top + sp.display * rowHeight;
-            ctx->fillColor(c.r, c.g, c.b, .16);
+            const bool chosen = current && sp.first >= current->first && sp.first < current->last;
+            ctx->fillColor(c.r, c.g, c.b, chosen ? .34 : .16);
             ctx->fillRect(x0, y0, x1 - x0, rowHeight);
             ctx->fillColor(c.r, c.g, c.b, .9);
+            if (chosen) ctx->fillRect(x0, y0 + 1, x1 - x0, 1);
             ctx->fillRect(x0, y0 + rowHeight - 4, x1 - x0, 3);
             if (sp.first >= first) ctx->fillRect(x0, y0 + 2, 1, rowHeight - 3);
             if (sp.first + sp.length <= first + valid) ctx->fillRect(x1 - 1, y0 + 2, 1, rowHeight - 3);
@@ -1163,8 +1190,12 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         if (auto error = spindleJob->error(); !error.empty()) return "Spindles unavailable: " + error;
         size_t inWindow = 0;
         for (const auto &sp : spindleFound) inWindow += sp.first < first + valid && sp.first + sp.length > first;
-        return jst::fmt::format("Spindles: {} here, {} in recording{}", inWindow, spindleFound.size(),
-                                spindleJob->staged() ? " (N1–N3)" : "");
+        std::string status = jst::fmt::format("Spindles: {} here, {} in recording{}", inWindow, spindleFound.size(),
+                                              spindleJob->staged() ? " (N1–N3)" : "");
+        if (currentSpindleGroup(first, valid)) {
+            status += jst::fmt::format(" · {} of {} events", *spindleCurrent + 1, spindleGroups.size());
+        }
+        return status;
     }
     static std::string stageText(EEG::Stage stage) {
         if (stage == EEG::Stage::None) return "not scored";

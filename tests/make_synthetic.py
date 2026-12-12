@@ -44,7 +44,7 @@ with (dest/'synthetic.eeg').open('wb') as f:
     for i in range(30000):
         f.write(struct.pack('<4f',*(100*math.sin(2*math.pi*hz*i/1000) for hz in (10,15,20,5))))
 # Spindle fixture: noise (SD 8 uV, fixed seed), a 1 Hz delta wave (30 uV) and 30 uV spindles with
-# 0.3 s cosine tapers. The plugin's detector finds exactly these four.
+# 0.3 s cosine tapers, plus one marker at 30 s. The plugin's detector finds exactly these four.
 (dest/'synthetic-spindles.vhdr').write_text('''Brain Vision Data Exchange Header File Version 1.0
 [Common Infos]
 Codepage=UTF-8
@@ -63,6 +63,7 @@ Ch1=Cz,,1,µV
 [Common Infos]
 DataFile=synthetic-spindles.eeg
 [Marker Infos]
+Mk1=Comment,Arousal,7501,1,0
 ''',encoding='utf-8')
 rng=random.Random(7)
 with (dest/'synthetic-spindles.eeg').open('wb') as f:
