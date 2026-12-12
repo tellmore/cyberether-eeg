@@ -19,6 +19,7 @@
 #include "montage.hh"
 #include "overview.hh"
 #include "spectral.hh"
+#include "review.hh"
 #include "spindles.hh"
 #include <bit>
 #include <array>
@@ -121,6 +122,12 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         double scale = 5;
     };
     EventTrack spindleTrack, waveTrack;
+    // Accept/reject review of the events, saved beside the recording after every decision.
+    EEG::ReviewStore review;
+    std::string reviewError;                         // last load/save failure, shown until a save works
+    std::string reviewNote;                          // last action, shown in the header for a few seconds
+    std::chrono::steady_clock::time_point reviewNoteAt;
+    bool reviewingWaves = false;                     // A/X/U act on the kind last stepped through
     std::vector<U64> positions, lengths, eventChannels;
     std::vector<size_t> selected, averaged; // channels read by rows; channels in the common average
     // The view is laid out in points (width x height) and drawn at pixelScale device pixels per
@@ -395,18 +402,30 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
     }
 
-    // N/P: events; Shift+N/P: spindle candidates; Alt+N/P: slow oscillations. Left/Right and
-    // PageUp/PageDown: one window (one epoch when paging). Home/End: first and last page.
+    // N/P: events; Shift+N/P: spindle candidates; Alt+N/P: slow oscillations. A/X accept/reject the
+    // spindle or slow wave last stepped to and move on to the next unreviewed one; U clears the
+    // decision; E exports the accepted events as markers. Left/Right and PageUp/PageDown: one window
+    // (one epoch when paging). Home/End: first and last page.
     void handleKey(KeyCode key, const KeyModifiers &mods) {
         const U64 first = attribute<U64>(input, "eegFirstFrame"), stride = input.shape()[1];
         auto step = [&](bool forward) {
-            if (mods.alt) jumpInTrack(waveTrack, showSlowWaves(), forward);
-            else if (mods.shift) jumpInTrack(spindleTrack, showSpindles(), forward);
-            else jumpToEvent(forward);
+            if (mods.alt) {
+                reviewingWaves = true;
+                jumpInTrack(waveTrack, showSlowWaves(), forward);
+            } else if (mods.shift) {
+                reviewingWaves = false;
+                jumpInTrack(spindleTrack, showSpindles(), forward);
+            } else {
+                jumpToEvent(forward);
+            }
         };
         switch (key) {
         case KeyCode::N: step(true); break;
         case KeyCode::P: step(false); break;
+        case KeyCode::A: decide(EEG::Verdict::Accepted); break;
+        case KeyCode::X: decide(EEG::Verdict::Rejected); break;
+        case KeyCode::U: decide(EEG::Verdict::Unreviewed); break;
+        case KeyCode::E: exportReview(); break;
         case KeyCode::RightArrow:
         case KeyCode::PageDown:
             if (first + stride < frames) requestSeek(double(first + stride) / rate);
@@ -597,6 +616,9 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
         try {
             sourcePath = attribute<std::string>(input, "eegSourcePath");
+            if (auto error = review.load(EEG::reviewFile(sourcePath)); !error.empty()) {
+                reviewError = "Review not loaded: " + error;
+            }
             reader = std::make_unique<eeg::Recording>(sourcePath);
             if (reader->frames != frames || reader->channels.size() != names.size()) {
                 reader.reset();
@@ -1135,6 +1157,214 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     }
 
     bool showOverview() const { return overview && display == "traces" && !sourcePath.empty(); }
+    // --- Review -----------------------------------------------------------------------------------
+    static constexpr const char *spindleKind = "Spindle", *waveKind = "Slow wave";
+    std::string stageTextAt(U64 frame) const {
+        const auto stage = EEG::stageAt(stageSpans, frame);
+        return stage == EEG::Stage::None ? "" : stage == EEG::Stage::Unscored ? "?" : EEG::stageName(stage);
+    }
+    std::string rowLabel(size_t display) const { return display < rows.size() ? rows[display].label : "?"; }
+    EEG::ReviewRecord recordOf(const EEG::SpindleCandidate &c) const {
+        EEG::ReviewRecord r;
+        r.key = {spindleKind, rowLabel(c.display), c.first, c.length};
+        auto f = [](double v, int digits) { return jst::fmt::format("{:.{}f}", v, digits); };
+        r.values = {{"Start", f(c.first / rate, 4)},
+                    {"End", f((c.first + c.length) / rate, 4)},
+                    {"Duration", f(c.length / rate, 4)},
+                    {"Stage", stageTextAt(c.first + c.length / 2)},
+                    {"Frequency", f(c.spindle.frequencyHz, 2)},
+                    {"Amplitude", f(c.spindle.peakToPeakUV, 2)},
+                    {"RelPower", f(c.spindle.relativePower, 3)}};
+        return r;
+    }
+    EEG::ReviewRecord recordOf(const EEG::SlowWaveCandidate &c) const {
+        EEG::ReviewRecord r;
+        r.key = {waveKind, rowLabel(c.display), c.first, c.length};
+        auto f = [](double v, int digits) { return jst::fmt::format("{:.{}f}", v, digits); };
+        r.values = {{"Start", f(c.first / rate, 4)},
+                    {"End", f((c.first + c.length) / rate, 4)},
+                    {"Duration", f(c.length / rate, 4)},
+                    {"Stage", stageTextAt(c.negPeak)},
+                    {"Frequency", f(c.wave.frequencyHz, 4)},
+                    {"NegPeak", f(c.negPeak / rate, 4)},
+                    {"MidCrossing", f(c.mid / rate, 4)},
+                    {"PosPeak", f(c.posPeak / rate, 4)},
+                    {"ValNegPeak", f(c.wave.negUV, 3)},
+                    {"ValPosPeak", f(c.wave.posUV, 3)},
+                    {"PTP", f(c.wave.ptpUV, 3)},
+                    {"Slope", f(c.wave.slope, 3)}};
+        return r;
+    }
+    template <typename Candidate> EEG::Verdict verdictOf(const Candidate &c) const {
+        return review.verdict({std::is_same_v<Candidate, EEG::SlowWaveCandidate> ? waveKind : spindleKind,
+                               rowLabel(c.display), c.first, c.length});
+    }
+    // The records of one group's candidates (those starting inside it).
+    std::vector<EEG::ReviewRecord> groupRecords(bool waves, size_t g) const {
+        std::vector<EEG::ReviewRecord> out;
+        const auto &track = waves ? waveTrack : spindleTrack;
+        if (g >= track.groups.size()) return out;
+        const auto &group = track.groups[g];
+        auto collect = [&](const auto &found) {
+            for (const auto &c : found) {
+                if (c.first >= group.first && c.first < group.last) out.push_back(recordOf(c));
+            }
+        };
+        if (waves) collect(waveFound);
+        else collect(spindleFound);
+        return out;
+    }
+    // Accepted or rejected when all its candidates are, otherwise unreviewed.
+    EEG::Verdict groupVerdict(bool waves, size_t g) const {
+        const auto records = groupRecords(waves, g);
+        if (records.empty()) return EEG::Verdict::Unreviewed;
+        const auto first = review.verdict(records.front().key);
+        for (const auto &r : records) {
+            if (review.verdict(r.key) != first) return EEG::Verdict::Unreviewed;
+        }
+        return first;
+    }
+    void noteReview(std::string text) {
+        reviewNote = std::move(text);
+        reviewNoteAt = std::chrono::steady_clock::now();
+        redraw = true;
+    }
+    // Writes the review file: every event of the kinds shown, with its verdict, and earlier decisions.
+    void saveReview() {
+        std::vector<EEG::ReviewRecord> current;
+        if (showSpindles()) for (const auto &c : spindleFound) current.push_back(recordOf(c));
+        if (showSlowWaves()) for (const auto &c : waveFound) current.push_back(recordOf(c));
+        const auto path = EEG::reviewFile(sourcePath);
+        if (auto error = review.save(path, std::move(current)); !error.empty()) {
+            reviewError = "Review not saved: " + error;
+        } else {
+            reviewError.clear();
+        }
+    }
+    // A/X/U on the group last stepped to (while it is in view); A and X then step to the next group
+    // that still has unreviewed candidates.
+    void decide(EEG::Verdict verdict) {
+        auto &track = reviewingWaves ? waveTrack : spindleTrack;
+        const bool shown = reviewingWaves ? showSlowWaves() : showSpindles();
+        const U64 first = attribute<U64>(input, "eegFirstFrame"), stride = input.shape()[1];
+        if (!shown || !eventsCollected || !currentGroup(track, first, stride)) {
+            noteReview(jst::fmt::format("Step to a {} first ({}+N)", reviewingWaves ? "slow wave" : "spindle",
+                                        reviewingWaves ? "Alt" : "Shift"));
+            return;
+        }
+        const size_t g = *track.current;
+        for (auto &record : groupRecords(reviewingWaves, g)) review.set(std::move(record), verdict);
+        saveReview();
+        const char *kind = reviewingWaves ? "Slow wave" : "Spindle";
+        if (verdict == EEG::Verdict::Unreviewed) {
+            noteReview(jst::fmt::format("{} {} of {}: decision cleared", kind, g + 1, track.groups.size()));
+            return;
+        }
+        std::optional<size_t> next;
+        for (size_t i = g + 1; i < track.groups.size() && !next; ++i) {
+            for (const auto &r : groupRecords(reviewingWaves, i)) {
+                if (review.verdict(r.key) == EEG::Verdict::Unreviewed) {
+                    next = i;
+                    break;
+                }
+            }
+        }
+        if (next) {
+            track.current = next;
+            requestSeek((track.groups[*next].centre() - 0.5 * double(stride)) / rate);
+            noteReview(jst::fmt::format("{} {} of {} {}", kind, g + 1, track.groups.size(), EEG::verdictName(verdict)));
+        } else {
+            noteReview(jst::fmt::format("{} {} of {} {}; none unreviewed after it", kind, g + 1, track.groups.size(),
+                                        EEG::verdictName(verdict)));
+        }
+    }
+    // E: the accepted events (overlaps across rows merged) as "Spindle accepted" / "Slow wave accepted"
+    // markers in <stem>-reviewed.vhdr/.vmrk.
+    void exportReview() {
+        if (!showEvents() || !eventsCollected) {
+            noteReview("Nothing to export yet");
+            return;
+        }
+        std::vector<EEG::ReviewMarker> markers;
+        std::set<EEG::ReviewKey> current;
+        auto add = [&](const auto &found, const char *description) {
+            for (const auto &c : found) {
+                current.insert(recordOf(c).key);
+                if (verdictOf(c) == EEG::Verdict::Accepted) markers.push_back({description, c.first, c.length});
+            }
+        };
+        add(spindleFound, "Spindle accepted");
+        add(waveFound, "Slow wave accepted");
+        for (const auto &r : review.stale(current)) {
+            if (r.verdict == EEG::Verdict::Accepted) {
+                markers.push_back({r.key.kind + " accepted", r.key.first, r.key.length});
+            }
+        }
+        markers = EEG::mergeMarkers(std::move(markers));
+        std::filesystem::path written;
+        if (auto error = EEG::exportReviewed(sourcePath, markers, &written); !error.empty()) {
+            noteReview("Export failed: " + error);
+        } else {
+            noteReview(jst::fmt::format("Exported {} accepted events to {}", markers.size(), written.filename().string()));
+        }
+    }
+    // A ✓ (accepted) or ✗ (rejected) mark of size 7 with its top-left at (x, y), drawn twice for weight.
+    void drawVerdictMark(EEG::Verdict verdict, double x, double y, const EEG::Color &c) {
+        auto ctx = context.get();
+        ctx->strokeColor(c.r, c.g, c.b, 1);
+        for (double d : {0.0, 1.0}) {
+            if (verdict == EEG::Verdict::Accepted) {
+                line(ctx, x, y + 4 + d, x + 2.5, y + 7 + d);
+                line(ctx, x + 2.5, y + 7 + d, x + 7, y + d);
+            } else if (verdict == EEG::Verdict::Rejected) {
+                line(ctx, x + d, y, x + 7 + d, y + 7);
+                line(ctx, x + d, y + 7, x + 7 + d, y);
+            }
+        }
+        ctx->stroke();
+    }
+    // Earlier decisions whose event is no longer detected, outlined on their row if it is shown.
+    void drawStaleReview(U64 first, U64 valid, U64 stride, double rowHeight) {
+        if (review.empty() || !eventsCollected) return;
+        std::set<EEG::ReviewKey> current;
+        for (const auto &c : spindleFound) current.insert(recordOf(c).key);
+        for (const auto &c : waveFound) current.insert(recordOf(c).key);
+        auto ctx = context.get();
+        for (const auto &r : review.stale(current)) {
+            const bool wave = r.key.kind == waveKind;
+            if ((wave && !showSlowWaves()) || (!wave && !showSpindles())) continue;
+            const U64 end = r.key.first + r.key.length;
+            if (r.key.first >= first + valid || end <= first) continue;
+            size_t row = rows.size();
+            for (size_t i = 0; i < rows.size(); ++i) {
+                if (rows[i].label == r.key.row) row = i;
+            }
+            if (row == rows.size()) continue;
+            const double x0 = left + double(std::max(first, r.key.first) - first) * (right - left) / stride;
+            const double x1 = left + double(std::min(first + valid, end) - first) * (right - left) / stride;
+            const double y0 = top + row * rowHeight;
+            const auto c = r.verdict == EEG::Verdict::Rejected ? EEG::Color{.55, .58, .62} : wave ? waveColor : spindleColor;
+            ctx->strokeColor(c.r, c.g, c.b, .8);
+            line(ctx, x0, y0 + 1, x1, y0 + 1);
+            line(ctx, x0, y0 + rowHeight - 1, x1, y0 + rowHeight - 1);
+            line(ctx, x0, y0 + 1, x0, y0 + rowHeight - 1);
+            line(ctx, x1, y0 + 1, x1, y0 + rowHeight - 1);
+            ctx->stroke();
+            drawVerdictMark(r.verdict, x0 + 3, y0 + (wave ? 6 : 4), c);
+        }
+    }
+    // "40 accepted, 12 rejected" over a track's groups, or "" before any decision.
+    std::string reviewCounts(bool waves) const {
+        const auto &track = waves ? waveTrack : spindleTrack;
+        size_t accepted = 0, rejected = 0;
+        for (size_t g = 0; g < track.groups.size(); ++g) {
+            const auto v = groupVerdict(waves, g);
+            accepted += v == EEG::Verdict::Accepted;
+            rejected += v == EEG::Verdict::Rejected;
+        }
+        return accepted || rejected ? jst::fmt::format(" · {} accepted, {} rejected", accepted, rejected) : "";
+    }
+
     bool showSpindles() const { return spindles && display == "traces" && !sourcePath.empty(); }
     bool showSlowWaves() const { return slowWaves && display == "traces" && !sourcePath.empty(); }
     bool showEvents() const { return showSpindles() || showSlowWaves(); }
@@ -1198,7 +1428,6 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     // the group last stepped to are shaded more strongly and outlined.
     void drawSpindles(U64 first, U64 valid, U64 stride, double rowHeight) {
         auto ctx = context.get();
-        const auto &c = spindleColor;
         const auto *current = currentGroup(spindleTrack, first, valid);
         for (const auto &sp : spindleFound) {
             if (sp.display >= rows.size() || sp.first >= first + valid || sp.first + sp.length <= first) continue;
@@ -1206,13 +1435,18 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             const double x1 = left + double(std::min(first + valid, sp.first + sp.length) - first) * (right - left) / stride;
             const double y0 = top + sp.display * rowHeight;
             const bool chosen = current && sp.first >= current->first && sp.first < current->last;
-            ctx->fillColor(c.r, c.g, c.b, chosen ? .34 : .16);
+            // Rejected candidates are grey and fainter; accepted and rejected ones carry a ✓ or ✗.
+            const auto verdict = verdictOf(sp);
+            const auto c = verdict == EEG::Verdict::Rejected ? EEG::Color{.55, .58, .62} : spindleColor;
+            const double fade = verdict == EEG::Verdict::Rejected ? .6 : 1;
+            ctx->fillColor(c.r, c.g, c.b, (chosen ? .34 : .16) * fade);
             ctx->fillRect(x0, y0, x1 - x0, rowHeight);
-            ctx->fillColor(c.r, c.g, c.b, .9);
+            ctx->fillColor(c.r, c.g, c.b, .9 * fade);
             if (chosen) ctx->fillRect(x0, y0 + 1, x1 - x0, 1);
             ctx->fillRect(x0, y0 + rowHeight - 4, x1 - x0, 3);
             if (sp.first >= first) ctx->fillRect(x0, y0 + 2, 1, rowHeight - 3);
             if (sp.first + sp.length <= first + valid) ctx->fillRect(x1 - 1, y0 + 2, 1, rowHeight - 3);
+            if (verdict != EEG::Verdict::Unreviewed && x1 - x0 > 12) drawVerdictMark(verdict, x0 + 3, y0 + 4, c);
         }
     }
     // Slow waves as a faint span on their own row with a bar along the row's top edge, solid over the
@@ -1220,7 +1454,6 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     // (bottom edge) riding the up-state shows both. The group last stepped to gets edge lines.
     void drawSlowWaves(U64 first, U64 valid, U64 stride, double rowHeight) {
         auto ctx = context.get();
-        const auto &c = waveColor;
         const auto *current = currentGroup(waveTrack, first, valid);
         auto x = [&](U64 frame) {
             return left + double(std::clamp(frame, first, first + valid) - first) * (right - left) / stride;
@@ -1230,17 +1463,21 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             if (w.display >= rows.size() || w.first >= first + valid || end <= first) continue;
             const double x0 = x(w.first), xm = x(w.mid), x1 = x(end), y0 = top + w.display * rowHeight;
             const bool chosen = current && w.first >= current->first && w.first < current->last;
-            ctx->fillColor(c.r, c.g, c.b, chosen ? .26 : .10);
+            const auto verdict = verdictOf(w);
+            const auto c = verdict == EEG::Verdict::Rejected ? EEG::Color{.55, .58, .62} : waveColor;
+            const double fade = verdict == EEG::Verdict::Rejected ? .6 : 1;
+            ctx->fillColor(c.r, c.g, c.b, (chosen ? .26 : .10) * fade);
             ctx->fillRect(x0, y0, x1 - x0, rowHeight);
-            ctx->fillColor(c.r, c.g, c.b, .95);
+            ctx->fillColor(c.r, c.g, c.b, .95 * fade);
             ctx->fillRect(x0, y0 + 1, xm - x0, 3);
-            ctx->fillColor(c.r, c.g, c.b, .5);
+            ctx->fillColor(c.r, c.g, c.b, .5 * fade);
             ctx->fillRect(xm, y0 + 1, x1 - xm, 3);
             if (chosen) {
-                ctx->fillColor(c.r, c.g, c.b, .95);
+                ctx->fillColor(c.r, c.g, c.b, .95 * fade);
                 if (w.first >= first) ctx->fillRect(x0, y0 + 1, 1, rowHeight - 2);
                 if (end <= first + valid) ctx->fillRect(x1 - 1, y0 + 1, 1, rowHeight - 2);
             }
+            if (verdict != EEG::Verdict::Unreviewed && x1 - x0 > 12) drawVerdictMark(verdict, x0 + 3, y0 + 6, c);
         }
     }
     const EEG::SpindleCandidate *spindleAt(size_t row, U64 frame) const {
@@ -1265,18 +1502,21 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         if (!eventsCollected) return jst::fmt::format("{}: searching {}%", what, int(100 * eventJob->progress()));
         if (auto error = eventJob->error(); !error.empty()) return what + " unavailable: " + error;
         std::string status;
-        auto add = [&](const char *name, const auto &found, const EventTrack &track, const char *stages) {
+        auto add = [&](const char *name, const auto &found, const EventTrack &track, const char *stages, bool waves) {
             size_t inWindow = 0;
             for (const auto &e : found) inWindow += e.first < first + valid && e.first + e.length > first;
-            std::string part = jst::fmt::format("{}: {} here, {} in recording{}", name, inWindow, found.size(),
-                                                eventJob->staged() ? std::string(" (") + stages + ")" : "");
+            // Compact, so both kinds fit on the line; the density strips show which stages were searched.
+            (void)stages;
+            std::string part = jst::fmt::format("{} {} here of {}", name, inWindow, found.size());
             if (currentGroup(track, first, valid)) {
-                part += jst::fmt::format(" · {} of {} events", *track.current + 1, track.groups.size());
+                part += jst::fmt::format(" · {}/{}", *track.current + 1, track.groups.size());
             }
+            part += reviewCounts(waves);
             status += (status.empty() ? "" : "   ·   ") + part;
         };
-        if (showSpindles()) add("Spindles", spindleFound, spindleTrack, "N1–N3");
-        if (showSlowWaves()) add("SO", waveFound, waveTrack, "N2–N3");
+        if (showSpindles()) add("Spindles", spindleFound, spindleTrack, "N1–N3", false);
+        if (showSlowWaves()) add("SO", waveFound, waveTrack, "N2–N3", true);
+        if (!reviewError.empty()) status += "   ·   " + reviewError;
         return status;
     }
     static std::string stageText(EEG::Stage stage) {
@@ -1643,7 +1883,12 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         if (showSlowWaves()) {
             drawDensity(first, stride, waveDensityTop(), waveTrack, waveColor, "Slow osc.", "slow waves", "N2–N3");
         }
-        if (!hovering && !overStrip) {
+        const bool noted = !reviewNote.empty() && std::chrono::steady_clock::now() - reviewNoteAt < std::chrono::seconds(4);
+        if (!hovering && !overStrip && noted) {
+            ctx->fillColor(1, .86, .45, 1);
+            label(ctx, 430, 25, reviewNote);
+            ink();
+        } else if (!hovering && !overStrip) {
             label(ctx, 430, 25,
                   jst::fmt::format("{}  ·  {}{}{}", spanLabel(), filterLabel(), center ? "  ·  centered" : "",
                                    negativeUp ? "  ·  negative up" : ""));
@@ -1679,12 +1924,12 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 stage != EEG::Stage::None) {
                 info += (info.empty() ? "" : "   ·   ") + stageText(stage);
             }
-            if (clockStart) {
-                info += (info.empty() ? "" : "   ·   ") + clockAt(double(first)) + " – " + clockAt(double(first + stride));
-            }
-            if (auto status = eventStatus(first, valid); !status.empty()) {
-                info += (info.empty() ? "" : "   ·   ") + status;
-            }
+            // The clock range is left out when the line would not fit with the event status.
+            const auto status = eventStatus(first, valid);
+            const std::string clock = clockStart ? clockAt(double(first)) + " – " + clockAt(double(first + stride)) : "";
+            auto join = [](std::string a, const std::string &b) { return b.empty() ? a : a + (a.empty() ? "" : "   ·   ") + b; };
+            const std::string full = join(join(info, clock), status);
+            info = ctx->textWidth(full) <= width - (left + 220) - 8 ? full : join(info, status);
             ctx->fillColor(.62, .68, .72, 1);
             label(ctx, left + 220, bottom + 52, info);
             ink();
@@ -1694,6 +1939,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         if (eventJob) eventPercent = int(100 * eventJob->progress());
         if (showSlowWaves()) drawSlowWaves(first, valid, stride, rowHeight);
         if (showSpindles()) drawSpindles(first, valid, stride, rowHeight);
+        if (showEvents()) drawStaleReview(first, valid, stride, rowHeight);
         for (size_t i = 0; i < rows.size(); ++i) {
             const auto *data = shown[i].data();
             double baseline = top + (i + .5) * rowHeight, offset = 0;

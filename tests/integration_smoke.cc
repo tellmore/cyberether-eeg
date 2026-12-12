@@ -6,7 +6,9 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <iostream>
 #include <thread>
 using namespace Jetstream;
@@ -306,6 +308,54 @@ int main(int argc, char** argv) try {
         require(!magentaAt(so,binX(0),165) && !magentaAt(so,binX(2),165), "slow waves off removes their strip");
         ok(graph->blockReconfigure("recording", {{"startSeconds",F64{10}}}), "seek back to 10 s again");
         compute();
+        // Review: from 0 s, Shift+N centres the 12.3 s spindle; A accepts it and moves on to the 25.1 s
+        // one; X rejects that and moves on to 38.4 s. Shift+P goes back to the rejected spindle, whose
+        // bottom bar at the window centre (x 667) is grey, and U makes it unreviewed (orange) again.
+        const auto folder=std::filesystem::path(spindles).parent_path();
+        const auto reviewCsv=folder/"synthetic-spindles-review.csv", reviewedVmrk=folder/"synthetic-spindles-reviewed.vmrk";
+        std::filesystem::remove(reviewCsv);
+        std::filesystem::remove(reviewedVmrk);
+        auto slurp=[](const std::filesystem::path& path){ std::ifstream in(path, std::ios::binary); std::stringstream text; text<<in.rdbuf(); return text.str(); };
+        auto occurrences=[](const std::string& text,const std::string& what){ size_t n=0; for(size_t at=text.find(what); at!=std::string::npos; at=text.find(what,at+1)) ++n; return n; };
+        ok(graph->blockReconfigure("recording", {{"startSeconds",F64{0}}}), "seek start for review");
+        compute();
+        shiftKey(KeyCode::N);
+        require(centredOn(12.3), "Shift+N centres the first spindle for review");
+        key(KeyCode::A);
+        require(centredOn(25.1), "A accepts the spindle and moves on to the next unreviewed one");
+        key(KeyCode::X);
+        require(centredOn(38.4), "X rejects the spindle and moves on");
+        shiftKey(KeyCode::P);
+        require(centredOn(25.1), "Shift+P goes back to the rejected spindle");
+        auto rv=capture("-review-rejected");
+        {
+            auto p=&rv[(657*1280+667)*4];
+            require(!orangeAt(rv,667,657) && p[0]>60 && std::abs(int(p[0])-int(p[2]))<40, "a rejected spindle's bar is grey");
+        }
+        std::string csv=slurp(reviewCsv);
+        require(csv.starts_with("Kind,Row,Status,") && occurrences(csv,"\nSpindle,Cz,")==4 &&
+                occurrences(csv,",accepted,")==1 && occurrences(csv,",rejected,")==1,
+                "the review file lists the four spindles with one accepted and one rejected");
+        key(KeyCode::U);
+        rv=capture("-review-cleared");
+        require(orangeAt(rv,667,657), "U makes the spindle unreviewed again");
+        csv=slurp(reviewCsv);
+        require(occurrences(csv,",accepted,")==1 && occurrences(csv,",rejected,")==0, "the cleared decision is saved");
+        key(KeyCode::E);
+        require(occurrences(slurp(reviewedVmrk),"=Comment,Spindle accepted,")==1, "E exports the accepted spindle as a marker");
+        // Reopening the recording reloads the review: a fresh export still has the accepted spindle.
+        std::filesystem::remove(reviewedVmrk);
+        ok(graph->blockReconfigure("recording", {{"filepath",std::string(argv[3])}}), "open another recording");
+        compute();
+        ok(graph->blockReconfigure("recording", {{"filepath",spindles}}), "reopen the reviewed recording");
+        compute();
+        surface=state("traces").surfaces.at(0);
+        tensor=state("recording").outputs.at("signal").tensor;
+        for(int i=0;i<40;++i){ ok(instance->present(),"present reopened"); std::this_thread::sleep_for(std::chrono::milliseconds(25)); }
+        key(KeyCode::E);
+        require(occurrences(slurp(reviewedVmrk),"=Comment,Spindle accepted,")==1, "reopening the recording restores the review");
+        ok(graph->blockReconfigure("recording", {{"startSeconds",F64{10}}}), "seek back to 10 s for the last checks");
+        compute();
         ok(graph->blockReconfigure("traces", {{"spindles",false}}), "spindles off");
         sp=capture("-spindles-off");
         require(!orange(420), "spindles off hides the candidates");
@@ -339,7 +389,7 @@ int main(int argc, char** argv) try {
     require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==10000, "resized overview click centres the window");
     ok(instance->stop(), "stop");
     ok(instance->destroy(), "destroy");
-    std::cout << "PASS: plugin, calibration, traces, event timing, hypnogram, spindle candidates, slow oscillations, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
+    std::cout << "PASS: plugin, calibration, traces, event timing, hypnogram, spindle candidates, slow oscillations, event review, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
 #ifdef _WIN32
     // CyberEther 2.0.0 destroys its Vulkan backend in jetstream.dll's DLL shutdown, after the NVIDIA
     // driver has detached, and crashes with 0xC0000005. Everything above has already been torn down

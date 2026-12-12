@@ -56,7 +56,8 @@ int main(int argc, char **argv) try {
     settle();
     const std::map<std::string, KeyCode> keys{{"Left", KeyCode::LeftArrow}, {"Right", KeyCode::RightArrow},
         {"PageUp", KeyCode::PageUp}, {"PageDown", KeyCode::PageDown}, {"Home", KeyCode::Home},
-        {"End", KeyCode::End}, {"N", KeyCode::N}, {"P", KeyCode::P}};
+        {"End", KeyCode::End}, {"N", KeyCode::N}, {"P", KeyCode::P}, {"A", KeyCode::A}, {"X", KeyCode::X},
+        {"U", KeyCode::U}, {"E", KeyCode::E}};
     for (int i = 5; i < argc; ++i) {
         std::string step = argv[i];
         if (step.starts_with("@")) {
@@ -104,9 +105,17 @@ int main(int argc, char **argv) try {
             }
             continue;
         }
-        if (step.starts_with("key:")) {
+        if (step.starts_with("key:")) { // key:N, key:shift+N, key:alt+P
+            std::string name = step.substr(4);
+            KeyModifiers mods;
+            for (auto [prefix, flag] : {std::pair{"shift+", &mods.shift}, std::pair{"alt+", &mods.alt}}) {
+                if (name.starts_with(prefix)) {
+                    *flag = true;
+                    name = name.substr(std::string(prefix).size());
+                }
+            }
             block("traces").surfaces.at(0)->pushInputEvent(
-                KeyEvent{.type = KeyEventType::Press, .key = keys.at(step.substr(4))});
+                KeyEvent{.type = KeyEventType::Press, .key = keys.at(name), .modifiers = mods});
             settle();
             continue;
         }

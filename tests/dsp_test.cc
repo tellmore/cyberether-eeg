@@ -7,6 +7,7 @@
 #include "../src/montage.hh"
 #include "../src/spectral.hh"
 #include "../src/spindles.hh"
+#include "../src/review.hh"
 #include <chrono>
 #include <random>
 #include <thread>
@@ -377,6 +378,90 @@ int main(int argc, char **argv) {
         check(half.size() == 7 && std::all_of(half.begin(), half.end(), [&](const auto &w) { return w.negPeak < mask.size() / 2; }),
               "only waves with masked peaks count");
         check(detectSlowWaves(std::vector<float>(size_t(600 * rate), 0.0f), rate).empty(), "a flat signal is skipped");
+    }
+    std::cout << "Event review\n";
+    try {
+        check(csvSplit(csvField("a, \"b\"") + ",x,\"\"") == std::vector<std::string>{"a, \"b\"", "x", ""},
+              "CSV fields with commas and quotes round-trip");
+        auto dir = std::filesystem::temp_directory_path() / "eeg-review-test";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        // A 10 s, 100 Hz, one-channel recording with one stimulus marker, CRLF line endings.
+        std::ofstream(dir / "night.vhdr", std::ios::binary)
+            << "Brain Vision Data Exchange Header File Version 1.0\r\n[Common Infos]\r\nCodepage=UTF-8\r\n"
+            << "DataFile=night.eeg\r\nMarkerFile=night.vmrk\r\nDataFormat=BINARY\r\n"
+            << "DataOrientation=MULTIPLEXED\r\nNumberOfChannels=1\r\nSamplingInterval=10000\r\n"
+            << "[Binary Infos]\r\nBinaryFormat=IEEE_FLOAT_32\r\n[Channel Infos]\r\nCh1=Cz,,1,µV\r\n";
+        std::ofstream(dir / "night.vmrk", std::ios::binary)
+            << "Brain Vision Data Exchange Marker File, Version 1.0\r\n[Common Infos]\r\nCodepage=UTF-8\r\n"
+            << "DataFile=night.eeg\r\n[Marker Infos]\r\nMk1=Stimulus,S  1,101,1,0\r\n\r\n";
+        {
+            std::ofstream data(dir / "night.eeg", std::ios::binary);
+            const std::vector<float> zeros(1000, 0.0f);
+            data.write(reinterpret_cast<const char *>(zeros.data()), std::streamsize(zeros.size() * sizeof(float)));
+        }
+        check(reviewFile(dir / "night.eeg") == dir / "night-review.csv", "the review file sits beside the header");
+        auto record = [](const std::string &kind, const std::string &row, uint64_t first, uint64_t length) {
+            ReviewRecord r;
+            r.key = {kind, row, first, length};
+            r.values = {{"Start", std::to_string(first / 100.0)}, {"Stage", "N2"}};
+            return r;
+        };
+        ReviewStore store;
+        check(store.load(dir / "night-review.csv").empty() && store.empty(), "a missing review file is an empty review");
+        const auto a = record("Spindle", "C3, left", 200, 100), b = record("Spindle", "C4", 210, 90),
+                   c = record("Slow wave", "C3, left", 500, 120), gone = record("Spindle", "Pz", 800, 60);
+        store.set(a, Verdict::Accepted);
+        store.set(b, Verdict::Rejected);
+        store.set(gone, Verdict::Accepted);
+        store.set(c, Verdict::Accepted);
+        store.set(c, Verdict::Unreviewed);
+        check(store.verdict(a.key) == Verdict::Accepted && store.verdict(b.key) == Verdict::Rejected &&
+                  store.verdict(c.key) == Verdict::Unreviewed,
+              "decisions are recorded and cleared");
+        check(store.save(dir / "night-review.csv", {a, b, c}).empty() && !std::filesystem::exists(dir / "night-review.csv.tmp"),
+              "the review saves through a temporary file");
+        ReviewStore again;
+        const auto loadError = again.load(dir / "night-review.csv");
+        const auto stale = again.stale({a.key, b.key, c.key});
+        check(loadError.empty() && again.verdict(a.key) == Verdict::Accepted && again.verdict(b.key) == Verdict::Rejected &&
+                  again.verdict(c.key) == Verdict::Unreviewed && stale.size() == 1 && stale[0].key == gone.key &&
+                  stale[0].values.at("Stage") == "N2",
+              "a reloaded review matches events by kind, row and frames, and keeps decisions no longer detected");
+        {
+            std::ifstream in(dir / "night-review.csv");
+            std::string line;
+            size_t rows = 0;
+            std::getline(in, line);
+            const bool header = line.starts_with("Kind,Row,Status,Start");
+            while (std::getline(in, line)) rows += !line.empty();
+            check(header && rows == 4, "the review file lists every current event and the stale decision");
+        }
+        const auto merged = mergeMarkers({{"Spindle accepted", 200, 100}, {"Spindle accepted", 250, 100},
+                                          {"Spindle accepted", 600, 50}, {"Slow wave accepted", 210, 100}});
+        check(merged.size() == 3 && merged[0].first == 200 && merged[0].length == 150 && merged[1].description == "Slow wave accepted",
+              "overlapping accepted events of one kind become one marker");
+        std::filesystem::path written;
+        const auto exportError = exportReviewed(dir / "night.vhdr", merged, &written);
+        check(exportError.empty() && written == dir / "night-reviewed.vhdr", "export writes the reviewed header: " + exportError);
+        eeg::Recording reviewed(dir / "night-reviewed.vhdr");
+        std::vector<std::string> labels;
+        for (const auto &m : reviewed.markers) labels.push_back(m.label + "@" + std::to_string(m.first) + "+" + std::to_string(m.length));
+        check(reviewed.frames == 1000 && labels == std::vector<std::string>{"Stimulus S  1@100+1", "Comment Spindle accepted@200+150",
+                                                                         "Comment Slow wave accepted@210+100",
+                                                                         "Comment Spindle accepted@600+50"},
+              "the reviewed copy reads the original data with the original and accepted markers");
+        {
+            std::ifstream in(dir / "night-reviewed.vmrk", std::ios::binary);
+            std::stringstream text;
+            text << in.rdbuf();
+            check(text.str().find("Mk2=Comment,Spindle accepted,201,150,0\r\n") != std::string::npos,
+                  "new markers follow the last marker, 1-based, with the original line endings");
+        }
+        eeg::Recording original(dir / "night.vhdr");
+        check(original.markers.size() == 1, "the original marker file is left alone");
+    } catch (const std::exception &e) {
+        check(false, std::string("event review: ") + e.what());
     }
     std::cout << "Spindle job (whole-recording pass)\n";
     try {
