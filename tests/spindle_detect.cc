@@ -1,9 +1,12 @@
-// Runs the trace view's spindle detector (src/spindles.hh) on one recording and writes the candidates as
-// CSV (Start, End, Duration in seconds, plus Frequency, Amplitude and RelPower), for
-// tools/score_dreams.py --csv. No CyberEther needed.
-//   spindle_detect RECORDING.vhdr OUT.csv [--channel EXPR] [--stages]
-// EXPR is one row of the Channels syntax (default: the first channel). --stages searches only N1-N3,
-// from the recording's stage markers, as the viewer does when the recording is scored.
+// Runs the trace view's background spindle and slow-wave search (src/spindles.hh, src/slowwaves.hh) on
+// one recording and writes the spindle candidates as CSV (Start, End, Duration in seconds, plus
+// Frequency, Amplitude and RelPower), or with --slow-waves the slow waves in YASA's sw_detect columns
+// (Start, NegPeak, MidCrossing, PosPeak, End, Duration, ValNegPeak, ValPosPeak, PTP, Slope, Frequency),
+// for tools/score_dreams.py --csv. No CyberEther needed.
+//   spindle_detect RECORDING.vhdr OUT.csv [--channel EXPR] [--stages] [--slow-waves]
+// EXPR is one row of the Channels syntax (default: the first channel). --stages searches only N1-N3
+// for spindles and N2-N3 for slow waves, from the recording's stage markers, as the viewer does when
+// the recording is scored.
 #include "../src/brainvision.hh"
 #include "../src/events.hh"
 #include "../src/montage.hh"
@@ -16,13 +19,15 @@
 
 int main(int argc, char **argv) try {
     std::string header, out, expression;
-    bool staged = false;
+    bool staged = false, slow = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--channel" && i + 1 < argc) {
             expression = argv[++i];
         } else if (arg == "--stages") {
             staged = true;
+        } else if (arg == "--slow-waves") {
+            slow = true;
         } else if (header.empty()) {
             header = arg;
         } else if (out.empty()) {
@@ -32,7 +37,7 @@ int main(int argc, char **argv) try {
         }
     }
     if (header.empty() || out.empty()) {
-        std::cerr << "Usage: spindle_detect RECORDING.vhdr OUT.csv [--channel EXPR] [--stages]\n";
+        std::cerr << "Usage: spindle_detect RECORDING.vhdr OUT.csv [--channel EXPR] [--stages] [--slow-waves]\n";
         return 2;
     }
     eeg::Recording recording(header);
@@ -58,13 +63,28 @@ int main(int argc, char **argv) try {
         if (spans.empty()) throw std::runtime_error("--stages: the recording has no stage markers");
     }
     const auto began = std::chrono::steady_clock::now();
-    EEG::SpindleJob job(header, {{0, rows[0]}}, averaged, spans);
+    EEG::SleepEventJob job(header, {{0, rows[0]}}, averaged, spans);
     while (!job.finished()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
     if (!job.error().empty()) throw std::runtime_error(job.error());
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
     std::ofstream csv(out);
+    if (slow) {
+        const auto waves = job.slowWaves();
+        const double rate = recording.rate;
+        csv << "Start,NegPeak,MidCrossing,PosPeak,End,Duration,ValNegPeak,ValPosPeak,PTP,Slope,Frequency\n";
+        for (const auto &c : waves) {
+            char line[240];
+            std::snprintf(line, sizeof line, "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.4f\n", c.first / rate,
+                          c.negPeak / rate, c.mid / rate, c.posPeak / rate, (c.first + c.length) / rate, c.length / rate,
+                          c.wave.negUV, c.wave.posUV, c.wave.ptpUV, c.wave.slope, c.wave.frequencyHz);
+            csv << line;
+        }
+        std::cout << waves.size() << " slow waves on " << rows[0].label << " in " << recording.frames / rate << " s at "
+                  << job.analysisRate() << " Hz" << (staged ? ", N2-N3 only" : "") << " (" << ms << " ms)\n";
+        return 0;
+    }
     csv << "Start,End,Duration,Frequency,Amplitude,RelPower\n";
-    const auto found = job.results();
+    const auto found = job.spindles();
     for (const auto &c : found) {
         const double start = double(c.first) / recording.rate, duration = double(c.length) / recording.rate;
         char line[160];

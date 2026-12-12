@@ -104,7 +104,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     int overviewImageWidth = 0, overviewImageHeight = 0; // device pixels
     std::string overviewImageScale;
     const EEG::Overview *overviewImageJob = nullptr;
-    std::unique_ptr<EEG::SpindleJob> spindleJob;   // spindle candidates over the whole recording
+    std::unique_ptr<EEG::SleepEventJob> spindleJob;   // spindle candidates over the whole recording
     std::string spindleKey;
     std::vector<EEG::SpindleCandidate> spindleFound; // copied once the job finishes
     bool spindleCollected = false;
@@ -1147,11 +1147,11 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             spindlePercent = -1;
             spindleKey = key;
             if (!chosen.empty()) {
-                spindleJob = std::make_unique<EEG::SpindleJob>(sourcePath, chosen, averaged, stageSpans);
+                spindleJob = std::make_unique<EEG::SleepEventJob>(sourcePath, chosen, averaged, stageSpans);
             }
         }
         if (spindleJob && !spindleCollected && spindleJob->finished()) {
-            spindleFound = spindleJob->results();
+            spindleFound = spindleJob->spindles();
             spindleGroups = EEG::groupSpindles(spindleFound);
             spindleBinWidth = EEG::spindleBinFrames(frames, rate);
             spindleBins = EEG::spindleDensity(spindleGroups, spindleJob->staged() ? stageSpans : std::vector<EEG::StageSpan>{},
