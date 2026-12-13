@@ -31,6 +31,8 @@ struct TraceControls {
     bool hypnogram = true;
     bool spindles = false;
     bool slowWaves = false;
+    std::string summaryEvents = "reviewed";
+    std::string summaryStage = "n2n3";
 };
 namespace Blocks {
 struct BrainVision : Block::Config, RecordingControls {
@@ -48,7 +50,7 @@ struct Traces : Block::Config, TraceControls {
     JST_BLOCK_PARAMS(channels, spanUV, center, waterfall, allChannels, filter, highpassHz, lowpassHz,
                      notch, events, display, maxHz, bandGuides,
                      estimator, scale, montage, eogSpanUV, emgSpanUV, negativeUp, overview, hypnogram, spindles,
-                     slowWaves);
+                     slowWaves, summaryEvents, summaryStage);
     JST_BLOCK_DESCRIPTION("EEG Trace View", "Stacked EEG waveforms and recording events.",
                           "Select channels in display order. Expand the view and hover for calibrated "
                           "sample values. Each row spans the configured voltage range.")
@@ -64,7 +66,7 @@ struct Traces : Module::Config, TraceControls {
     JST_MODULE_PARAMS(channels, spanUV, center, waterfall, allChannels, filter, highpassHz, lowpassHz,
                       notch, events, display, maxHz, bandGuides,
                       estimator, scale, montage, eogSpanUV, emgSpanUV, negativeUp, overview, hypnogram, spindles,
-                     slowWaves);
+                     slowWaves, summaryEvents, summaryStage);
 };
 } // namespace Modules
 } // namespace Jetstream

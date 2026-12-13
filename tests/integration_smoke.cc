@@ -412,6 +412,37 @@ int main(int argc, char** argv) try {
         key(KeyCode::Delete);
         require(occurrences(slurp(reviewCsv),",manual,")==0, "Delete removes the added spindle under the pointer");
         require(!orangeAt(capture("-removed"),660,172), "the removed spindle is no longer drawn");
+        // Summary display: the review now has one accepted spindle (12.3 s) of the four. E writes
+        // <recording>-summary.csv; the recording is unscored, so its one stage line per row is "Recording".
+        // The title "Spindles" is drawn in orange at the top left.
+        const auto summaryCsv=folder/"synthetic-spindles-summary.csv";
+        auto summaryCount=[&](const std::string& kind){
+            std::filesystem::remove(summaryCsv);
+            key(KeyCode::E);
+            const auto text=slurp(summaryCsv);
+            const auto at=text.find("\n"+kind+",");
+            if(at==std::string::npos) return -1;
+            auto fields=text.substr(at+1, text.find('\n',at+1)-at-1);
+            for(int i=0;i<4;++i) fields=fields.substr(fields.find(',')+1);
+            return std::stoi(fields.substr(0,fields.find(',')));
+        };
+        ok(graph->blockReconfigure("traces", {{"display",std::string("summary")}}), "summary display");
+        for(int i=0;i<5;++i){ ok(instance->present(),"present summary"); compute(); }
+        {
+            auto sm=capture("-summary");
+            bool title=false;
+            for(int y=64;y<84 && !title;++y) for(int x=84;x<150 && !title;++x) title=orangeAt(sm,x,y);
+            require(title, "the summary shows the spindle table");
+        }
+        require(summaryCount("Spindle,reviewed,Recording,Cz")==4, "the summary counts the four spindles not rejected");
+        ok(graph->blockReconfigure("traces", {{"summaryEvents",std::string("accepted")}}), "summarise accepted only");
+        require(summaryCount("Spindle,accepted,Recording,Cz")==1, "accepted only counts the one accepted spindle");
+        ok(graph->blockReconfigure("traces", {{"slowWaves",true},{"summaryEvents",std::string("detected")}}), "summarise all detected, with slow waves");
+        for(int i=0;i<40;++i){ ok(instance->present(),"present summary slow waves"); std::this_thread::sleep_for(std::chrono::milliseconds(25)); }
+        require(summaryCount("Slow wave,detected,Recording,Cz")==3, "the summary counts the three slow waves");
+        ok(graph->blockReconfigure("traces", {{"display",std::string("traces")},{"slowWaves",false},{"summaryEvents",std::string("reviewed")}}),
+           "back to traces");
+        compute();
         ok(graph->blockReconfigure("recording", {{"startSeconds",F64{10}}}), "seek back to 10 s for the last checks");
         compute();
         ok(graph->blockReconfigure("traces", {{"spindles",false}}), "spindles off");
@@ -447,7 +478,7 @@ int main(int argc, char** argv) try {
     require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==10000, "resized overview click centres the window");
     ok(instance->stop(), "stop");
     ok(instance->destroy(), "destroy");
-    std::cout << "PASS: plugin, calibration, traces, event timing, hypnogram, spindle candidates, slow oscillations, event review, added events, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
+    std::cout << "PASS: plugin, calibration, traces, event timing, hypnogram, spindle candidates, slow oscillations, event review, added events, sleep event summary, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
 #ifdef _WIN32
     // CyberEther 2.0.0 destroys its Vulkan backend in jetstream.dll's DLL shutdown, after the NVIDIA
     // driver has detached, and crashes with 0xC0000005. Everything above has already been torn down

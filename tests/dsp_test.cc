@@ -8,6 +8,7 @@
 #include "../src/spectral.hh"
 #include "../src/spindles.hh"
 #include "../src/review.hh"
+#include "../src/summary.hh"
 #include "../src/coupling.hh"
 #include <chrono>
 #include <random>
@@ -549,6 +550,56 @@ int main(int argc, char **argv) {
         check(original.markers.size() == 1, "the original marker file is left alone");
     } catch (const std::exception &e) {
         check(false, std::string("event review: ") + e.what());
+    }
+    std::cout << "Sleep event summary\n";
+    {
+        const auto d = describe({1, 2, 3, 4, NAN});
+        check(d.n == 4 && near(d.mean, 2.5, 1e-12) && near(d.sd, std::sqrt(5.0 / 3), 1e-12),
+              "mean and sample SD (ddof 1) skip missing values");
+        check(describe({7}).n == 1 && std::isnan(describe({7}).sd) && describe({}).n == 0, "one value has no SD");
+        const double pi = std::numbers::pi;
+        const auto c = circular({pi - 0.1, -pi + 0.1});
+        check(c.n == 2 && near(std::abs(c.mean), pi, 1e-9) && near(c.r, std::cos(0.1), 1e-9),
+              "the circular mean of angles either side of ±π is π, with R cos(0.1)");
+        check(near(circular({0.3, 0.3, 0.3}).r, 1, 1e-12) && near(circular({0, pi / 2, pi, -pi / 2}).r, 0, 1e-12),
+              "R is 1 for equal angles and 0 for evenly spread ones");
+        const auto h = angleHistogram({-pi, -0.01, 0.01, pi / 2, pi}, 4);
+        check(h == std::vector<size_t>{2, 1, 1, 1}, "the phase histogram bins from -π, with π wrapping to -π");
+        // Two rows; the scoring has 2 min of N2, 1 min of N3 and 1 min of W at 100 Hz.
+        const double rate = 100;
+        const std::vector<StageSpan> spans{{0, 6000, Stage::W}, {6000, 12000, Stage::N2}, {18000, 6000, Stage::N3}};
+        check(near(stageMinutes(spans, {Stage::N2, Stage::N3}, {}, 24000, rate), 3, 1e-12) &&
+                  near(stageMinutes(spans, {}, {Stage::N2, Stage::N3}, 24000, rate), 3, 1e-12) &&
+                  near(stageMinutes({}, {Stage::N2}, {}, 24000, rate), 4, 1e-12),
+              "stage minutes count the chosen stages, the searched ones for all stages, or the whole recording");
+        auto event = [](size_t row, Stage stage, double duration, double frequency, bool coupling = false, double phase = 0,
+                        double ndPAC = 0) {
+            SummaryEvent e;
+            e.row = row;
+            e.stage = stage;
+            e.measures = {duration, frequency};
+            e.coupling = coupling;
+            e.phase = phase;
+            e.ndPAC = ndPAC;
+            return e;
+        };
+        std::vector<SummaryEvent> events{event(0, Stage::N2, 0.6, 12, true, 0.2, 0.1), event(0, Stage::N2, 1.0, 14, true, 0.4, 0),
+                                         event(1, Stage::N3, 0.8, 13), event(1, Stage::W, 2.0, 11)};
+        SummaryEvent added = event(1, Stage::N2, 0.9, NAN); // added by hand: no frequency
+        events.push_back(added);
+        const auto lines = summarize(events, {"C3", "C4"}, 2, {Stage::N2, Stage::N3}, true, 3);
+        check(lines.size() == 3 && lines[0].row == "C3" && lines[2].row == "All rows", "one line per row, then all rows");
+        check(lines[0].count == 2 && near(lines[0].density, 2.0 / 3, 1e-12) && near(lines[0].measures[0].mean, 0.8, 1e-12) &&
+                  lines[0].phase.n == 2 && near(lines[0].phase.mean, 0.3, 1e-9) && lines[0].significant == 1,
+              "a row's count, density per minute of the stages, means and coupling");
+        check(lines[1].count == 2 && lines[1].measures[0].n == 2 && lines[1].measures[1].n == 1 &&
+                  near(lines[1].measures[1].mean, 13, 1e-12),
+              "events outside the stages are left out, and an added event has a duration but no frequency");
+        check(lines[2].count == 4 && near(lines[2].density, 4.0 / 3 / 2, 1e-12) && lines[2].measures[0].n == 4,
+              "all rows pool the events, with the mean density over rows");
+        const auto unstaged = summarize(events, {"C3", "C4"}, 2, {Stage::N2}, false, 4);
+        check(unstaged.back().count == 5, "an unscored recording counts every event");
+        check(stageChoice("n3").label == "N3" && stageChoice("nonsense").key == "n2n3", "stage choices by key, N2+N3 by default");
     }
     std::cout << "Spindle job (whole-recording pass)\n";
     try {
