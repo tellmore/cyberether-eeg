@@ -200,7 +200,9 @@ class WindowJob {
                         const int64_t first = landmark - int64_t(r.window.before(rate));
                         const int64_t end = landmark + int64_t(r.window.after(rate)) + 1;
                         if (first < 0 || end > int64_t(frames) || first < groupStart || end > groupEnd) continue;
-                        result.samples.assign(x.begin() + (first - groupStart), x.begin() + (end - groupStart));
+                        result.samples.resize(size_t(end - first));
+                        std::transform(x.begin() + (first - groupStart), x.begin() + (end - groupStart),
+                                       result.samples.begin(), [](double v) { return float(v); });
                         result.ok = std::all_of(result.samples.begin(), result.samples.end(),
                                                 [](float v) { return std::isfinite(v); });
                     }
