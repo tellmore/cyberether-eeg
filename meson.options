@@ -1,0 +1,1 @@
+option('cyberether', type : 'string', value : '2.1.0', description : 'Exact CyberEther version to build against.')

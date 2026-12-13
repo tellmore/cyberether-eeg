@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Build against the installed Windows x64 CyberEther 2.0.0 runtime.
+r"""Build the Windows x64 plugin bundle against a CyberEther runtime.
 
-Requires matching v2.0.0 source, fmt 11.2.0 source, CMake and MSVC x64 tools.
-Does not rebuild or replace CyberEther. The release ships no import library;
-one is generated from the installed DLL's actual exports.
+    python tools/build_windows.py C:\src\CyberEther-2.1.0 C:\src\fmt-11.2.0 [--app RUNTIME]
+
+The runtime is the installed CyberEther, or with --app a folder holding cyberether.exe and its
+DLLs, such as an unpacked cyberether-windows-x86_64.tar.gz from the release page. Its version
+picks the build: the source tree must be the same release. Requires fmt 11.2.0 source, CMake and
+MSVC x64 tools. Does not rebuild or replace CyberEther. The release ships no import library; one
+is generated from the runtime's actual exports. Output: build/windows-x86_64-<version>/ and
+dist/CyberEtherEEG-<version>-windows-x86_64.cep.
 """
 import argparse
 import os
@@ -13,11 +18,13 @@ import subprocess
 import sys
 import shutil
 
+from cyberether import ROOT, app_version, bundle, plugin_version, source_version
+
 def run(*args, **kw):
     return subprocess.run([str(a) for a in args], check=True, **kw)
 
 def main():
-    root = Path(__file__).resolve().parents[1]
+    root = ROOT
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
     parser.add_argument('fmt', type=Path)
@@ -25,17 +32,18 @@ def main():
     args = parser.parse_args()
     source, fmt, app = args.source.resolve(), args.fmt.resolve(), args.app.resolve()
     exe, dll = app / 'cyberether.exe', app / 'jetstream.dll'
-    version = subprocess.check_output([str(exe), '--version'], text=True).strip()
-    if version != 'CyberEther v2.0.0-release':
-        parser.error('This build requires the CyberEther 2.0.0 release.')
-    if not re.search(r"version:\s*'2\.0\.0'", (source / 'meson.build').read_text()):
-        parser.error('Use the v2.0.0 CyberEther source tree.')
-    build = root / 'build/windows-x86_64'
+    version = app_version(exe)
+    if version is None:
+        parser.error(f'{exe} is not a CyberEther release.')
+    if source_version(source) != version:
+        parser.error(f'The runtime is CyberEther {version}; use the v{version} source tree, not {source_version(source)}.')
+    build = root / f'build/windows-x86_64-{version}'
     sdk = build / 'sdk/jetstream'
     sdk.mkdir(parents=True, exist_ok=True)
     # The plugin uses backend-independent public interfaces only, never backend
     # implementation headers. These are the public Windows release definitions.
-    values = dict(version='2.0.0', version_major='2', version_minor='0', version_patch='0',
+    major, minor, patch = version.split('.')
+    values = dict(version=version, version_major=major, version_minor=minor, version_patch=patch,
                   build_id='windows-x86_64', buildtype='release', optimization='3', debug='false', native='false')
     enabled = {'JST_IS_SHARED', 'JST_RELEASE_MODE', 'JST_OS_WINDOWS', 'JETSTREAM_BACKEND_CPU_AVAILABLE',
                'JETSTREAM_LOADER_FMT_AVAILABLE'}
@@ -67,15 +75,20 @@ def main():
         '-DFMT_INCLUDE=' + str(fmt / 'include'), '-DFMT_SOURCE=' + str(fmt_source),
         '-DJETSTREAM_LIBRARY=' + str(library))
     run('cmake', '--build', build / 'cmake', '--config', 'Release', '--parallel', '4')
-    runtime_copy = build / 'cmake/Release/jetstream.dll'
-    if not runtime_copy.exists() or runtime_copy.read_bytes() != dll.read_bytes():
-        shutil.copy2(dll, runtime_copy)
-    bundle = root / 'dist/CyberEtherEEG-windows-x86_64.cep'
+    # The tests run against this runtime: jetstream.dll and the DLLs it loads (2.1.0 adds FFmpeg
+    # and libdatachannel for remote sharing).
+    for runtime_dll in app.glob('*.dll'):
+        copy = build / 'cmake/Release' / runtime_dll.name
+        if not copy.exists() or copy.read_bytes() != runtime_dll.read_bytes():
+            shutil.copy2(runtime_dll, copy)
+    (build / 'runtime.txt').write_text(str(app) + '\n')
+    output = bundle(version, 'windows-x86_64')
+    output.parent.mkdir(exist_ok=True)
     run(sys.executable, source / 'examples/plugins/blueprint/tools/bundler.py',
-        '--output', bundle, '--id', 'eeg', '--title', 'BrainVision EEG Viewer', '--version', '0.6.0',
-        '--cyberether', '2.0.0', '--build', 'windows-x86_64',
+        '--output', output, '--id', 'eeg', '--title', 'BrainVision EEG Viewer', '--version', plugin_version(),
+        '--cyberether', version, '--build', 'windows-x86_64',
         '--library', build / 'cmake/Release/cyberether_eeg.dll', '--example', root / 'examples/eeg-viewer.yml')
-    print(bundle)
+    print(output)
 
 if __name__ == '__main__':
     main()

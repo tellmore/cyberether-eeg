@@ -9,6 +9,8 @@ from pathlib import Path
 import subprocess
 from tempfile import NamedTemporaryFile
 
+from cyberether import BUILDS, app_version, bundles
+
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("header", type=Path, nargs="?")
@@ -54,12 +56,18 @@ header = header.expanduser().resolve()
 if header.suffix.lower() != ".vhdr" or not header.is_file():
     parser.error("Choose an existing .vhdr file.")
 app = Path("/Applications/CyberEther.app/Contents/MacOS/cyberether")
-plugin = root / "dist/CyberEtherEEG.cep"
 if sys.platform == 'win32':
     app = Path(os.environ['LOCALAPPDATA']) / 'CyberEther/current/cyberether.exe'
-    plugin = root / 'dist/CyberEtherEEG-windows-x86_64.cep' 
-if not (app.is_file() and plugin.is_file()):
-    parser.error("CyberEther 2.0.0 and the project's dist/CyberEtherEEG.cep are required.")
+# The bundle made for the installed CyberEther; a plugin loads only in that exact version.
+available = bundles(BUILDS[sys.platform])
+version = app_version(app) if app.is_file() else None
+if version is None:
+    parser.error("CyberEther is not installed. Install " +
+                 (" or ".join(available) if available else "a supported version") + " from its release page.")
+if version not in available:
+    parser.error(f"This project has no plugin bundle for the installed CyberEther {version}; "
+                 f"bundles in dist/ are for {', '.join(available) or 'no version'}.")
+plugin = available[version]
 if any(ord(c) < 32 for c in str(header)):
     parser.error("The recording path contains an unsupported control character.")
 # Keep a saved flowgraph per path so CyberEther's normal Save action persists edits.
@@ -67,7 +75,14 @@ directory = root / "recordings"
 directory.mkdir(exist_ok=True)
 suffix = hashlib.sha256(os.fsencode(header)).hexdigest()[:10]
 legacy = directory / f"{header.stem}-{suffix}.yml"
-graph = directory / f"{header.stem}-{suffix}-2.0.0.yml"
+graph = directory / f"{header.stem}-{suffix}-{version}.yml"
+# A recording first opened in an earlier CyberEther keeps its saved flowgraph.
+def saved_version(path):
+    match = re.fullmatch(rf"{re.escape(header.stem)}-{suffix}-(\d+)\.(\d+)\.(\d+)\.yml", path.name)
+    return tuple(int(p) for p in match.groups()) if match else None
+earlier = sorted((p for p in directory.glob(f"{header.stem}-{suffix}-*.yml") if saved_version(p)), key=saved_version)
+if not graph.exists() and earlier:
+    graph.write_text(earlier[-1].read_text(encoding="utf-8"), encoding="utf-8")
 if not graph.exists():
     template = (root / "examples/eeg-viewer.yml").read_text(encoding="utf-8")
     path = str(header).replace("'", "''")

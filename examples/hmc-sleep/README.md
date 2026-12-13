@@ -4,7 +4,7 @@ Subject SN001 of the Haaglanden Medisch Centrum (HMC) sleep staging database is 
 
 ## Run the demo
 
-With CyberEther 2.0.0, the EEG plugin bundle in this project, and uv installed, run these commands from the project root.
+With CyberEther 2.1.0 or 2.0.0, the EEG plugin bundle in this project, and uv installed, run these commands from the project root.
 
 ```sh
 uv run --script tools/hmc_sleep_demo.py
