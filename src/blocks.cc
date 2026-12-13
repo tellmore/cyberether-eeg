@@ -63,13 +63,15 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
             {{"type", "text"}}));
         JST_CHECK(defineInterfaceConfig(
             "display", "Display",
-            "Traces over time, a time-frequency waterfall, or averaged power spectra (PSD) of the "
-            "displayed rows over the window.",
+            "Traces over time, a time-frequency waterfall, averaged power spectra (PSD) of the "
+            "displayed rows over the window, or a whole-night summary of the spindles and slow "
+            "oscillations.",
             {{"type", "dropdown"},
              {"options", Parser::Sequence{
                              Parser::Map{{"label", "Traces"}, {"value", "traces"}},
                              Parser::Map{{"label", "Spectral waterfall"}, {"value", "waterfall"}},
                              Parser::Map{{"label", "Power spectrum (PSD)"}, {"value", "psd"}},
+                             Parser::Map{{"label", "Sleep event summary"}, {"value", "summary"}},
                          }}}));
         if (candidate()->display == "traces") {
             JST_CHECK(defineInterfaceConfig(
@@ -82,6 +84,8 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
                 "Strip above the traces showing the scored sleep stages (W, R, N1, N2, N3) over the whole "
                 "recording, read from stage markers such as Sleep stage N2. Click it to go there.",
                 {{"type", "bool"}}));
+        }
+        if (candidate()->display == "traces" || candidate()->display == "summary") {
             JST_CHECK(defineInterfaceConfig(
                 "spindles", "Spindle candidates",
                 "Mark sleep spindle candidates on EEG rows (YASA-style detector: relative sigma power, "
@@ -94,6 +98,30 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
                 "75–350 µV peak to peak). Searched with the spindle candidates, only N2–N3 when the "
                 "recording has stage markers. Alt+N and Alt+P step through them.",
                 {{"type", "bool"}}));
+        }
+        if (candidate()->display == "summary") {
+            JST_CHECK(defineInterfaceConfig(
+                "summaryEvents", "Summarise",
+                "Which events the summary counts: those not rejected in review (accepted, unreviewed and "
+                "added by hand), only accepted and added ones, or every detected event.",
+                {{"type", "dropdown"},
+                 {"options", Parser::Sequence{
+                                 Parser::Map{{"label", "Not rejected"}, {"value", "reviewed"}},
+                                 Parser::Map{{"label", "Accepted only"}, {"value", "accepted"}},
+                                 Parser::Map{{"label", "All detected"}, {"value", "detected"}},
+                             }}}));
+            JST_CHECK(defineInterfaceConfig(
+                "summaryStage", "Sleep stages",
+                "Stages the summary covers; densities are per minute of these stages. Ignored for "
+                "recordings without stage markers.",
+                {{"type", "dropdown"},
+                 {"options", Parser::Sequence{
+                                 Parser::Map{{"label", "N2 + N3"}, {"value", "n2n3"}},
+                                 Parser::Map{{"label", "N2"}, {"value", "n2"}},
+                                 Parser::Map{{"label", "N3"}, {"value", "n3"}},
+                                 Parser::Map{{"label", "N1"}, {"value", "n1"}},
+                                 Parser::Map{{"label", "All stages searched"}, {"value", "all"}},
+                             }}}));
         }
         if (candidate()->display == "waterfall") {
             JST_CHECK(defineInterfaceConfig("allChannels", "All-channel grid",
@@ -123,7 +151,7 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
                              Parser::Map{{"label", "Relative to median"}, {"value", "relative"}},
                          }}}));
         }
-        if (candidate()->display != "traces") {
+        if (candidate()->display == "waterfall" || candidate()->display == "psd") {
             JST_CHECK(defineInterfaceConfig("maxHz", "Max frequency",
                                             "Upper frequency of spectral displays, capped at Nyquist. "
                                             "25 Hz covers most sleep activity.",

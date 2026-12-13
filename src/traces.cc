@@ -21,6 +21,7 @@
 #include "spectral.hh"
 #include "review.hh"
 #include "spindles.hh"
+#include "summary.hh"
 #include <bit>
 #include <array>
 #include <map>
@@ -29,6 +30,7 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <functional>
 #include <numeric>
 #include <optional>
 #include <sstream>
@@ -433,6 +435,10 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 jumpToEvent(forward);
             }
         };
+        if (display == "summary") {
+            if (key == KeyCode::E) exportSummary();
+            return;
+        }
         switch (key) {
         case KeyCode::N: step(true); break;
         case KeyCode::P: step(false); break;
@@ -575,8 +581,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             }
         }
         const auto &c = *candidate();
-        if (c.display != "traces" && c.display != "waterfall" && c.display != "psd") {
-            JST_ERROR("[EEG] Display must be traces, waterfall or psd.");
+        if (c.display != "traces" && c.display != "waterfall" && c.display != "psd" && c.display != "summary") {
+            JST_ERROR("[EEG] Display must be traces, waterfall, psd or summary.");
             return Result::ERROR;
         }
         if (!std::isfinite(c.maxHz) || c.maxHz <= 0) {
@@ -701,6 +707,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         hypnogram = candidate()->hypnogram;
         spindles = candidate()->spindles;
         slowWaves = candidate()->slowWaves;
+        summaryEvents = candidate()->summaryEvents;
+        summaryStage = candidate()->summaryStage;
         estimator = candidate()->estimator;
         scale = candidate()->scale;
         bandGuides = candidate()->bandGuides;
@@ -1200,7 +1208,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         r.values = {{"Start", f(c.first / rate, 4)},
                     {"End", f((c.first + c.length) / rate, 4)},
                     {"Duration", f(c.length / rate, 4)},
-                    {"Stage", stageTextAt(c.first + c.length / 2)},
+                    {"Stage", stageTextAt(c.first)},
                     {"Frequency", f(c.spindle.frequencyHz, 2)},
                     {"Amplitude", f(c.spindle.peakToPeakUV, 2)},
                     {"RelPower", f(c.spindle.relativePower, 3)}};
@@ -1661,8 +1669,366 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         return forms[2];
     }
 
-    bool showSpindles() const { return spindles && display == "traces" && !sourcePath.empty(); }
-    bool showSlowWaves() const { return slowWaves && display == "traces" && !sourcePath.empty(); }
+    // --- Summary (Display: Sleep event summary) --------------------------------------------------------
+    static const std::vector<std::string> &summaryMeasures(bool waves) {
+        static const std::vector<std::string> spindle{"Duration", "Frequency", "Amplitude", "RMS", "RelPower"},
+            wave{"Duration", "Frequency", "ValNegPeak", "ValPosPeak", "PTP", "Slope"};
+        return waves ? wave : spindle;
+    }
+    static std::set<EEG::Stage> searchedStages(bool waves) {
+        if (waves) return {EEG::Stage::N2, EEG::Stage::N3};
+        return {EEG::Stage::N1, EEG::Stage::N2, EEG::Stage::N3};
+    }
+    // The events of one kind the summary counts, on the searched EEG rows (the first eight), with how
+    // many were accepted, unreviewed, added and rejected across the recording.
+    struct SummarySet {
+        std::vector<EEG::SummaryEvent> events;
+        std::vector<std::string> rows;
+        size_t accepted = 0, unreviewed = 0, added = 0, rejected = 0;
+    };
+    SummarySet summarySet(bool waves) const {
+        SummarySet set;
+        std::vector<size_t> lineOf(rows.size(), SIZE_MAX);
+        for (size_t r = 0; r < rows.size() && set.rows.size() < 8; ++r) {
+            if (rows[r].kind != EEG::Kind::EEG) continue;
+            lineOf[r] = set.rows.size();
+            set.rows.push_back(rows[r].label);
+        }
+        const bool acceptedOnly = summaryEvents == "accepted", everyDetected = summaryEvents == "detected";
+        auto take = [&](EEG::Verdict v) {
+            if (v == EEG::Verdict::Rejected) {
+                ++set.rejected;
+                return everyDetected;
+            }
+            if (v == EEG::Verdict::Unreviewed) {
+                ++set.unreviewed;
+                return !acceptedOnly;
+            }
+            ++set.accepted;
+            return true;
+        };
+        auto onRow = [&](size_t display) { return display < lineOf.size() && lineOf[display] != SIZE_MAX; };
+        if (waves) {
+            for (const auto &c : waveFound) {
+                if (!onRow(c.display) || !take(verdictOf(c))) continue;
+                EEG::SummaryEvent e;
+                e.row = lineOf[c.display];
+                e.stage = EEG::stageAt(stageSpans, c.negPeak);
+                e.measures = {c.length / rate, c.wave.frequencyHz, c.wave.negUV, c.wave.posUV, c.wave.ptpUV, c.wave.slope};
+                e.coupling = c.wave.coupling;
+                e.phase = c.wave.phase;
+                e.ndPAC = c.wave.ndPAC;
+                e.withSpindle = c.withSpindle;
+                set.events.push_back(std::move(e));
+            }
+        } else {
+            for (const auto &c : spindleFound) {
+                if (!onRow(c.display) || !take(verdictOf(c))) continue;
+                EEG::SummaryEvent e;
+                e.row = lineOf[c.display];
+                e.stage = EEG::stageAt(stageSpans, c.first);
+                e.measures = {c.length / rate, c.spindle.frequencyHz, c.spindle.peakToPeakUV, c.spindle.rmsUV,
+                              c.spindle.relativePower};
+                set.events.push_back(std::move(e));
+            }
+        }
+        // Added events carry only their duration; a slow wave's stage is taken at its middle.
+        for (const auto &r : everyDetected ? std::vector<EEG::ReviewRecord>{} : manualOf(waves)) {
+            const size_t d = rowIndex(r.key.row);
+            if (!onRow(d)) continue;
+            ++set.added;
+            EEG::SummaryEvent e;
+            e.row = lineOf[d];
+            e.stage = EEG::stageAt(stageSpans, waves ? r.key.first + r.key.length / 2 : r.key.first);
+            e.measures.assign(summaryMeasures(waves).size(), NAN);
+            e.measures[0] = r.key.length / rate;
+            set.events.push_back(std::move(e));
+        }
+        return set;
+    }
+    std::string compositionText(const SummarySet &set) const {
+        if (summaryEvents == "detected") {
+            return jst::fmt::format("all {} detected, review ignored", set.accepted + set.unreviewed + set.rejected);
+        }
+        if (summaryEvents == "accepted") {
+            return jst::fmt::format("{} accepted, {} added  ·  {} unreviewed and {} rejected left out", set.accepted,
+                                    set.added, set.unreviewed, set.rejected);
+        }
+        return jst::fmt::format("{} accepted, {} unreviewed, {} added  ·  {} rejected left out", set.accepted,
+                                set.unreviewed, set.added, set.rejected);
+    }
+    // Lines for one kind over a stage choice, or nothing when that kind is not searched in those stages.
+    std::optional<std::vector<EEG::SummaryLine>> summaryLines(bool waves, const EEG::StageChoice &choice,
+                                                              const SummarySet &set, double *minutes = nullptr) const {
+        const bool staged = !stageSpans.empty();
+        const auto searched = searchedStages(waves);
+        if (staged && !choice.stages.empty() &&
+            std::none_of(choice.stages.begin(), choice.stages.end(), [&](auto st) { return searched.contains(st); })) {
+            return std::nullopt;
+        }
+        const double m = EEG::stageMinutes(stageSpans, choice.stages, searched, frames, rate);
+        if (minutes) *minutes = m;
+        return EEG::summarize(set.events, set.rows, summaryMeasures(waves).size(), choice.stages, staged, m);
+    }
+    static std::string meanSd(const EEG::Stat &s, int digits) {
+        if (!s.n) return "–";
+        if (!std::isfinite(s.sd)) return jst::fmt::format("{:.{}f}", s.mean, digits);
+        return jst::fmt::format("{:.{}f} ± {:.{}f}", s.mean, digits, s.sd, digits);
+    }
+    // One kind's table from y: a title with the event counts, a header, a line per row and "All rows".
+    // Returns the y below it.
+    double drawSummaryTable(bool waves, double y) {
+        auto ctx = context.get();
+        const auto set = summarySet(waves);
+        const auto &choice = EEG::stageChoice(summaryStage);
+        const auto &c = waves ? waveColor : spindleColor;
+        ctx->fillColor(c.r, c.g, c.b, 1);
+        label(ctx, left, y + 14, waves ? "Slow oscillations" : "Spindles");
+        ctx->fillColor(.62, .68, .72, 1);
+        label(ctx, left + 150, y + 14, compositionText(set));
+        y += 24;
+        const auto lines = summaryLines(waves, choice, set);
+        if (!lines) {
+            label(ctx, left, y + 16, jst::fmt::format("Not searched in {}: slow oscillations are searched in N2 and N3.", choice.label));
+            return y + 24;
+        }
+        struct Column {
+            const char *title;
+            double width;
+            std::function<std::string(const EEG::SummaryLine &)> cell;
+        };
+        auto pct = [](size_t part, size_t whole) { return whole ? jst::fmt::format("{:.0f}%", 100.0 * part / whole) : std::string("–"); };
+        std::vector<Column> columns{
+            {"Row", 110, [](auto &l) { return l.row; }},
+            {"Count", 58, [](auto &l) { return std::to_string(l.count); }},
+            {"Per min", 70, [](auto &l) { return std::isfinite(l.density) ? jst::fmt::format("{:.2f}", l.density) : "–"; }},
+            {"Duration s", 108, [](auto &l) { return meanSd(l.measures[0], 2); }},
+            {"Frequency Hz", 112, [&](auto &l) { return meanSd(l.measures[1], waves ? 2 : 1); }}};
+        if (waves) {
+            columns.push_back({"PTP µV", 92, [](auto &l) { return meanSd(l.measures[4], 0); }});
+            columns.push_back({"Slope µV/s", 108, [](auto &l) { return meanSd(l.measures[5], 0); }});
+            columns.push_back({"σ phase", 62, [](auto &l) {
+                                   return l.phase.n ? jst::fmt::format("{:+.0f}°", l.phase.mean * 180 / std::numbers::pi) : "–";
+                               }});
+            columns.push_back({"R", 46, [](auto &l) { return l.phase.n ? jst::fmt::format("{:.2f}", l.phase.r) : "–"; }});
+            columns.push_back({"ndPAC sig.", 78, [&](auto &l) { return pct(l.significant, l.phase.n); }});
+            columns.push_back({"+ spindle", 70, [&](auto &l) { return pct(l.withSpindle, l.count); }});
+        } else {
+            columns.push_back({"Amplitude µV", 108, [](auto &l) { return meanSd(l.measures[2], 0); }});
+            columns.push_back({"Rel. σ power", 108, [](auto &l) { return meanSd(l.measures[4], 2); }});
+        }
+        // Each column as wide as its widest text plus a gap.
+        for (auto &col : columns) {
+            double w = ctx->textWidth(col.title, true);
+            for (const auto &l : *lines) w = std::max(w, ctx->textWidth(col.cell(l), true));
+            col.width = std::ceil(w) + 18;
+        }
+        double x = left;
+        ctx->fillColor(.62, .68, .72, 1);
+        for (const auto &col : columns) {
+            ctx->text(x, y + 14, col.title, true);
+            x += col.width;
+        }
+        ctx->fillColor(.20, .28, .31, 1);
+        ctx->fillRect(left, y + 20, x - left, 1);
+        y += 22;
+        for (size_t i = 0; i < lines->size(); ++i) {
+            const auto &l = (*lines)[i];
+            const bool all = i + 1 == lines->size();
+            if (all) {
+                ctx->fillColor(.20, .28, .31, 1);
+                ctx->fillRect(left, y + 2, x - left, 1);
+                y += 3;
+            }
+            ctx->fillColor(.85, .90, .92, all ? 1 : .85);
+            double cx = left;
+            for (const auto &col : columns) {
+                ctx->text(cx, y + 14, col.cell(l), true);
+                cx += col.width;
+            }
+            y += 18;
+        }
+        return y;
+    }
+    // The slow-wave phase at the sigma peak as a circular histogram (0° = up-state peak at the top,
+    // positive = after it, clockwise; ±180° = trough), with the mean direction drawn at length R.
+    void drawPhaseHistogram(double cx, double cy, double radius) {
+        auto ctx = context.get();
+        const auto set = summarySet(true);
+        const auto &choice = EEG::stageChoice(summaryStage);
+        const bool staged = !stageSpans.empty();
+        std::vector<double> phases;
+        for (const auto &e : set.events) {
+            if (e.coupling && (!staged || choice.stages.empty() || choice.stages.contains(e.stage))) phases.push_back(e.phase);
+        }
+        auto at = [&](double phase, double r) { return std::pair{cx + r * std::sin(phase), cy - r * std::cos(phase)}; };
+        ctx->fillColor(.62, .68, .72, 1);
+        const std::string title = jst::fmt::format("SO phase at σ peak  (n = {})", phases.size());
+        label(ctx, cx - ctx->textWidth(title) / 2, cy - radius - 26, title);
+        ctx->strokeColor(.20, .28, .31, 1);
+        for (int i = 0; i <= 96; ++i) {
+            auto [x, y] = at(2 * std::numbers::pi * i / 96, radius);
+            if (i) ctx->lineTo(x, y);
+            else ctx->moveTo(x, y);
+        }
+        line(ctx, cx - radius, cy, cx + radius, cy);
+        line(ctx, cx, cy - radius, cx, cy + radius);
+        ctx->stroke();
+        ctx->fillColor(.62, .68, .72, 1);
+        ctx->text(cx - ctx->textWidth("up-peak", true) / 2, cy - radius - 6, "up-peak", true);
+        ctx->text(cx - ctx->textWidth("trough", true) / 2, cy + radius + 14, "trough", true);
+        ctx->text(cx + radius + 4, cy + 4, "+90°", true);
+        ctx->text(cx - radius - 4 - ctx->textWidth("−90°", true), cy + 4, "−90°", true);
+        if (phases.empty()) return;
+        constexpr size_t bins = 18;
+        const auto counts = EEG::angleHistogram(phases, bins);
+        const size_t peak = *std::max_element(counts.begin(), counts.end());
+        // Each sector filled with radial strokes every half degree.
+        const auto &c = waveColor;
+        ctx->strokeColor(c.r, c.g, c.b, .85);
+        for (size_t b = 0; b < bins; ++b) {
+            if (!counts[b]) continue;
+            const double r = radius * double(counts[b]) / double(peak);
+            const double a0 = -std::numbers::pi + 2 * std::numbers::pi * b / bins, step = std::numbers::pi / 360;
+            for (double a = a0 + step / 2; a < a0 + 2 * std::numbers::pi / bins; a += step) {
+                auto [x, y] = at(a, r);
+                line(ctx, cx, cy, x, y);
+            }
+        }
+        ctx->stroke();
+        const auto mean = EEG::circular(phases);
+        auto [mx, my] = at(mean.mean, radius * mean.r);
+        ctx->strokeColor(1, 1, 1, .95);
+        line(ctx, cx, cy, mx, my);
+        line(ctx, cx + 1, cy, mx + 1, my);
+        ctx->stroke();
+        ctx->fillColor(1, 1, 1, 1);
+        ctx->fillRect(mx - 2, my - 2, 4, 4);
+        ctx->fillColor(.85, .90, .92, 1);
+        const std::string readout = jst::fmt::format("mean {:+.0f}°  ·  R {:.2f}", mean.mean * 180 / std::numbers::pi, mean.r);
+        label(ctx, cx - ctx->textWidth(readout) / 2, cy + radius + 36, readout);
+    }
+    void drawSummary() {
+        auto ctx = context.get();
+        ensureEvents();
+        if (eventJob) eventPercent = int(100 * eventJob->progress());
+        const bool staged = !stageSpans.empty();
+        const auto &choice = EEG::stageChoice(summaryStage);
+        const char *setName = summaryEvents == "accepted"   ? "accepted and added events"
+                              : summaryEvents == "detected" ? "all detected events"
+                                                            : "events not rejected";
+        ctx->fillColor(.85, .90, .92, 1);
+        label(ctx, 430, 25, jst::fmt::format("Sleep event summary  ·  {}  ·  {}",
+                                            staged ? choice.label : "whole recording (no sleep stages)", setName));
+        auto message = [&](const std::string &text) { label(ctx, left, plotTop + 30, text); };
+        if (!showEvents()) return message("Turn on Spindle candidates or Slow oscillations to summarise them.");
+        if (!eventJob) return message("No EEG rows to search.");
+        if (!eventsCollected) return message(jst::fmt::format("Searching the recording: {}%", int(100 * eventJob->progress())));
+        if (auto error = eventJob->error(); !error.empty()) return message("Search failed: " + error);
+        double y = plotTop - 4;
+        if (showSpindles()) y = drawSummaryTable(false, y) + 22;
+        if (showSlowWaves()) {
+            drawSummaryTable(true, y);
+            if (summaryLines(true, choice, SummarySet{})) drawPhaseHistogram(right - 115, plotTop + 125, 85);
+        }
+        // Notes along the bottom; a fresh export note replaces the first.
+        std::string density;
+        if (!staged) {
+            density = jst::fmt::format("Densities per minute of the recording ({:.1f} min)", frames / rate / 60);
+        } else if (choice.stages.empty()) {
+            density = "Densities per minute of the stages searched (spindles N1–N3, slow oscillations N2–N3)";
+        } else {
+            density = jst::fmt::format("Densities per minute of {} ({:.1f} min)", choice.label,
+                                       EEG::stageMinutes(stageSpans, choice.stages, {}, frames, rate));
+        }
+        ctx->fillColor(.62, .68, .72, 1);
+        label(ctx, left, bottom + 28, density + ";  All rows: the mean density over rows, and every row's events pooled");
+        const bool noted = !reviewNote.empty() && std::chrono::steady_clock::now() - reviewNoteAt < std::chrono::seconds(4);
+        if (noted) ctx->fillColor(1, .86, .45, 1);
+        label(ctx, left, bottom + 52,
+              noted ? reviewNote : "Added events count in Count, Per min and Duration only  ·  E saves the summary as CSV");
+    }
+    // E in the summary: <recording>-summary.csv with every kind shown, stage choice and row.
+    void exportSummary() {
+        if (!showEvents() || !eventsCollected) {
+            noteReview("Nothing to summarise yet");
+            return;
+        }
+        const auto header = EEG::reviewHeader(sourcePath);
+        const auto path = header.parent_path() / (header.stem().string() + "-summary.csv");
+        std::vector<std::string> measures{"Duration", "Frequency", "Amplitude", "RMS", "RelPower",
+                                          "ValNegPeak", "ValPosPeak", "PTP", "Slope"};
+        std::vector<std::string> columns{"Kind", "Events", "Stage", "Row", "Count", "Density", "Minutes"};
+        for (const auto &m : measures) {
+            columns.push_back(m);
+            columns.push_back(m + "_SD");
+        }
+        for (const char *c : {"PhaseAtSigmaPeak", "PhaseR", "Coupled", "ndPACSignificant", "WithSpindle"}) columns.push_back(c);
+        auto number = [](double v, int digits) { return std::isfinite(v) ? jst::fmt::format("{:.{}f}", v, digits) : std::string(); };
+        const bool staged = !stageSpans.empty();
+        auto temporary = path;
+        temporary += ".tmp";
+        size_t written = 0;
+        {
+            std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                noteReview("Summary not saved: cannot write in " + path.parent_path().string());
+                return;
+            }
+            for (size_t i = 0; i < columns.size(); ++i) out << (i ? "," : "") << columns[i];
+            out << "\n";
+            for (bool waves : {false, true}) {
+                if (!(waves ? showSlowWaves() : showSpindles())) continue;
+                const auto set = summarySet(waves);
+                const auto &names = summaryMeasures(waves);
+                std::vector<EEG::StageChoice> choices;
+                if (staged) choices = EEG::stageChoices();
+                else choices.push_back({"recording", "Recording", {}});
+                for (const auto &choice : choices) {
+                    double minutes = 0;
+                    const auto lines = summaryLines(waves, choice, set, &minutes);
+                    if (!lines) continue;
+                    for (const auto &l : *lines) {
+                        std::map<std::string, std::string> v{
+                            {"Kind", waves ? waveKind : spindleKind}, {"Events", summaryEvents}, {"Stage", choice.label},
+                            {"Row", l.row}, {"Count", std::to_string(l.count)}, {"Density", number(l.density, 4)},
+                            {"Minutes", number(minutes, 2)}};
+                        for (size_t m = 0; m < names.size(); ++m) {
+                            v[names[m]] = l.measures[m].n ? number(l.measures[m].mean, 6) : "";
+                            v[names[m] + "_SD"] = number(l.measures[m].sd, 6);
+                        }
+                        if (waves) {
+                            v["Coupled"] = std::to_string(l.phase.n);
+                            v["WithSpindle"] = std::to_string(l.withSpindle);
+                            if (l.phase.n) {
+                                v["PhaseAtSigmaPeak"] = number(l.phase.mean, 6);
+                                v["PhaseR"] = number(l.phase.r, 6);
+                                v["ndPACSignificant"] = std::to_string(l.significant);
+                            }
+                        }
+                        for (size_t i = 0; i < columns.size(); ++i) {
+                            auto it = v.find(columns[i]);
+                            out << (i ? "," : "") << EEG::csvField(it == v.end() ? "" : it->second);
+                        }
+                        out << "\n";
+                        ++written;
+                    }
+                }
+            }
+            if (!out) {
+                noteReview("Summary not saved: cannot write " + temporary.filename().string());
+                return;
+            }
+        }
+        std::error_code error;
+        std::filesystem::rename(temporary, path, error);
+        if (error) noteReview("Summary not saved: " + error.message());
+        else noteReview(jst::fmt::format("Saved {} summary lines to {}", written, path.filename().string()));
+    }
+
+    // Spindles and slow waves are searched for the trace view's marks and for the summary.
+    bool showSpindles() const { return spindles && (display == "traces" || display == "summary") && !sourcePath.empty(); }
+    bool showSlowWaves() const { return slowWaves && (display == "traces" || display == "summary") && !sourcePath.empty(); }
     bool showEvents() const { return showSpindles() || showSlowWaves(); }
     static constexpr EEG::Color spindleColor{1.0, .58, .20};
     static constexpr EEG::Color waveColor{.96, .38, .86};
@@ -1884,7 +2250,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     // Whether a point lies on a whole-recording strip (overview, hypnogram, spindle or slow-wave
     // density), which seeks on click.
     bool overStrips(double x, double y) const {
-        if (x < left || x >= right) return false;
+        if (display != "traces" || x < left || x >= right) return false;
         return (showOverview() && y >= stripTop && y < stripBottom) ||
                (showHypnogram() && y >= hypnogramTop() && y < hypnogramTop() + hypnogramHeight) ||
                (showSpindles() && y >= densityTop() && y < densityTop() + densityHeight) ||
@@ -2216,6 +2582,10 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         label(ctx, 12, 25,
               jst::fmt::format("{:.3f} – {:.3f} s    /    {:.3f} s", first / rate, (first + valid) / rate,
                                frames / rate));
+        if (display == "summary") {
+            drawSummary();
+            return;
+        }
         if (display == "waterfall") {
             drawWaterfall(first, valid, stride);
             return;
