@@ -66,7 +66,9 @@ template <typename T> T attribute(const Tensor &tensor, const char *key) {
     }
     return *ptr;
 }
+// Checks first: Tensor::attribute logs an error for a missing key, and these keys are often absent.
 template <typename T> std::optional<T> optionalAttribute(const Tensor &tensor, const char *key) {
+    if (!tensor.hasAttribute(key)) return std::nullopt;
     auto value = tensor.attribute(key);
     auto ptr = std::any_cast<T>(&value);
     return ptr ? std::optional<T>(*ptr) : std::nullopt;
