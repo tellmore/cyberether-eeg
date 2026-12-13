@@ -130,6 +130,16 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     std::string reviewNote;                          // last action, shown in the header for a few seconds
     std::chrono::steady_clock::time_point reviewNoteAt;
     bool reviewingWaves = false;                     // A/X/U act on the kind last stepped through
+    // A span dragged across one row, to add as an event the detectors missed (S spindle, W slow wave).
+    struct Selection {
+        size_t row = 0;
+        U64 anchor = 0, end = 0; // recording frames where the drag started and where it is now
+        double pressX = 0;
+        bool dragging = true, moved = false;
+        U64 first() const { return std::min(anchor, end); }
+        U64 last() const { return std::max(anchor, end); }
+    };
+    std::optional<Selection> selection;
     std::vector<U64> positions, lengths, eventChannels;
     std::vector<size_t> selected, averaged; // channels read by rows; channels in the common average
     // The view is laid out in points (width x height) and drawn at pixelScale device pixels per
@@ -406,8 +416,10 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
 
     // N/P: events; Shift+N/P: spindle candidates; Alt+N/P: slow oscillations. A/X accept/reject the
     // spindle or slow wave last stepped to and move on to the next unreviewed one; U clears the
-    // decision; E exports the accepted events as markers. Left/Right and PageUp/PageDown: one window
-    // (one epoch when paging). Home/End: first and last page.
+    // decision; E exports the accepted events as markers. After dragging across a missed event on its
+    // row, S adds it as a spindle and W as a slow wave; Esc drops the selection; Delete or Backspace
+    // removes the added event under the pointer. Left/Right and PageUp/PageDown: one window (one epoch
+    // when paging). Home/End: first and last page.
     void handleKey(KeyCode key, const KeyModifiers &mods) {
         const U64 first = attribute<U64>(input, "eegFirstFrame"), stride = input.shape()[1];
         auto step = [&](bool forward) {
@@ -428,6 +440,16 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         case KeyCode::X: decide(EEG::Verdict::Rejected); break;
         case KeyCode::U: decide(EEG::Verdict::Unreviewed); break;
         case KeyCode::E: exportReview(); break;
+        case KeyCode::S: addSelection(false); break;
+        case KeyCode::W: addSelection(true); break;
+        case KeyCode::Escape:
+            if (selection) {
+                selection.reset();
+                redraw = true;
+            }
+            break;
+        case KeyCode::Delete:
+        case KeyCode::Backspace: removeHovered(); break;
         case KeyCode::RightArrow:
         case KeyCode::PageDown:
             if (first + stride < frames) requestSeek(double(first + stride) / rate);
@@ -803,7 +825,12 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                     // Centre the window on the clicked time (paging then snaps to its epoch).
                     const double t = (x - left) / (right - left) * double(frames) / rate;
                     requestSeek(t - double(input.shape()[1]) / rate / 2);
+                } else {
+                    startSelection(x, y);
                 }
+            }
+            if (auto mouse = SurfaceMouseEvent(event); mouse && mouse->type != MouseEventType::Click) {
+                dragSelection(*mouse);
             }
             if (auto mouse = SurfaceMouseEvent(event); mouse && display != "waterfall") {
                 mouseX = mouse->type == MouseEventType::Leave ? -1 : mouse->position.x * width;
@@ -1261,9 +1288,14 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             return;
         }
         const size_t g = *track.current;
+        const char *kind = reviewingWaves ? "Slow wave" : "Spindle";
+        if (groupRecords(reviewingWaves, g).empty()) {
+            noteReview(jst::fmt::format("{} {} of {} was added by hand; Delete removes it", kind, g + 1,
+                                        track.groups.size()));
+            return;
+        }
         for (auto &record : groupRecords(reviewingWaves, g)) review.set(std::move(record), verdict);
         saveReview();
-        const char *kind = reviewingWaves ? "Slow wave" : "Spindle";
         if (verdict == EEG::Verdict::Unreviewed) {
             noteReview(jst::fmt::format("{} {} of {}: decision cleared", kind, g + 1, track.groups.size()));
             return;
@@ -1287,7 +1319,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
     }
     // E: the accepted events (overlaps across rows merged) as "Spindle accepted" / "Slow wave accepted"
-    // markers in <stem>-reviewed.vhdr/.vmrk.
+    // markers, and the added ones as "Spindle added" / "Slow wave added", in <stem>-reviewed.vhdr/.vmrk.
     void exportReview() {
         if (!showEvents() || !eventsCollected) {
             noteReview("Nothing to export yet");
@@ -1305,7 +1337,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         add(waveFound, "Slow wave accepted");
         for (const auto &r : review.stale(current)) {
             if (r.verdict == EEG::Verdict::Accepted) {
-                markers.push_back({r.key.kind + " accepted", r.key.first, r.key.length});
+                markers.push_back({r.key.kind + (EEG::isManual(r) ? " added" : " accepted"), r.key.first, r.key.length});
             }
         }
         markers = EEG::mergeMarkers(std::move(markers));
@@ -1313,7 +1345,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         if (auto error = EEG::exportReviewed(sourcePath, markers, &written); !error.empty()) {
             noteReview("Export failed: " + error);
         } else {
-            noteReview(jst::fmt::format("Exported {} accepted events to {}", markers.size(), written.filename().string()));
+            noteReview(jst::fmt::format("Exported {} events to {}", markers.size(), written.filename().string()));
         }
     }
     // A ✓ (accepted) or ✗ (rejected) mark of size 7 with its top-left at (x, y), drawn twice for weight.
@@ -1339,6 +1371,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         for (const auto &c : waveFound) current.insert(recordOf(c).key);
         auto ctx = context.get();
         for (const auto &r : review.stale(current)) {
+            if (EEG::isManual(r)) continue; // drawn by drawManual
             const bool wave = r.key.kind == waveKind;
             if ((wave && !showSlowWaves()) || (!wave && !showSpindles())) continue;
             const U64 end = r.key.first + r.key.length;
@@ -1361,7 +1394,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             drawVerdictMark(r.verdict, x0 + 3, y0 + (wave ? 6 : 4), c);
         }
     }
-    // "40 accepted, 12 rejected" over a track's groups, or "" before any decision.
+    // "40 accepted, 12 rejected, 2 added" over a track's groups, or "" before any decision.
     std::string reviewCounts(bool waves) const {
         const auto &track = waves ? waveTrack : spindleTrack;
         size_t accepted = 0, rejected = 0;
@@ -1370,7 +1403,262 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             accepted += v == EEG::Verdict::Accepted;
             rejected += v == EEG::Verdict::Rejected;
         }
-        return accepted || rejected ? jst::fmt::format(" · {} accepted, {} rejected", accepted, rejected) : "";
+        const size_t added = manualOf(waves).size();
+        if (!accepted && !rejected && !added) return "";
+        return jst::fmt::format(" · {} accepted, {} rejected", accepted, rejected) +
+               (added ? jst::fmt::format(", {} added", added) : "");
+    }
+
+    // --- Events added by hand -----------------------------------------------------------------------
+    size_t rowIndex(const std::string &label) const {
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (rows[i].label == label) return i;
+        }
+        return rows.size();
+    }
+    // The added events of one kind on rows of the current montage.
+    std::vector<EEG::ReviewRecord> manualOf(bool waves) const {
+        std::vector<EEG::ReviewRecord> out;
+        for (auto &r : review.manual()) {
+            if (r.key.kind == (waves ? waveKind : spindleKind) && rowIndex(r.key.row) < rows.size()) out.push_back(r);
+        }
+        return out;
+    }
+    // The shortest added event of a shown kind covering a frame on a row.
+    std::optional<EEG::ReviewRecord> manualAt(size_t row, U64 frame) const {
+        std::optional<EEG::ReviewRecord> found;
+        for (bool waves : {false, true}) {
+            if (!(waves ? showSlowWaves() : showSpindles())) continue;
+            for (auto &r : manualOf(waves)) {
+                if (rowIndex(r.key.row) == row && frame >= r.key.first && frame < r.key.first + r.key.length &&
+                    (!found || r.key.length < found->key.length)) {
+                    found = r;
+                }
+            }
+        }
+        return found;
+    }
+    // Rebuilds a kind's stepping groups from its detected and added events; the group containing
+    // `focus` (a frame) becomes the current one.
+    void regroup(bool waves, std::optional<U64> focus = std::nullopt) {
+        struct Span {
+            U64 first, length;
+        };
+        std::vector<Span> spans;
+        auto collect = [&](const auto &found) {
+            for (const auto &c : found) spans.push_back({c.first, c.length});
+        };
+        if (waves) collect(waveFound);
+        else collect(spindleFound);
+        for (const auto &r : manualOf(waves)) spans.push_back({r.key.first, r.key.length});
+        auto &track = waves ? waveTrack : spindleTrack;
+        track.groups = EEG::groupEvents(std::move(spans));
+        track.current.reset();
+        for (size_t g = 0; focus && g < track.groups.size(); ++g) {
+            if (*focus >= track.groups[g].first && *focus < track.groups[g].last) track.current = g;
+        }
+    }
+    // The recording frame under x in the trace view, within the samples shown.
+    U64 frameAtX(double x) const {
+        const U64 first = attribute<U64>(input, "eegFirstFrame"), stride = input.shape()[1];
+        const U64 valid = std::min(stride, attribute<U64>(input, "eegValidFrames"));
+        const double t = std::clamp((x - left) / double(right - left), 0.0, 1.0);
+        return first + std::min<U64>(valid, U64(std::llround(t * double(stride))));
+    }
+    // A press on a trace row starts a selection on that row; a click without a drag clears it.
+    void startSelection(double x, double y) {
+        if (selection) redraw = true;
+        selection.reset();
+        if (display != "traces" || rows.empty() || x < left || x >= right || y < top || y >= bottom) return;
+        const U64 frame = frameAtX(x);
+        Selection next;
+        next.row = std::min<size_t>(size_t((y - top) * double(rows.size()) / double(bottom - top)), rows.size() - 1);
+        next.anchor = next.end = frame;
+        next.pressX = x;
+        selection = next;
+        reviewNote.clear(); // the header shows the selection
+    }
+    void dragSelection(const MouseEvent &mouse) {
+        if (!selection || !selection->dragging) return;
+        const double x = mouse.position.x * width;
+        switch (mouse.type) {
+        case MouseEventType::Move:
+            selection->end = frameAtX(x);
+            selection->moved = selection->moved || std::abs(x - selection->pressX) > 3;
+            break;
+        case MouseEventType::Release:
+            if (mouse.button != MouseButton::Left) return;
+            if (mouse.positioned) {
+                selection->end = frameAtX(x);
+                selection->moved = selection->moved || std::abs(x - selection->pressX) > 3;
+            }
+            selection->dragging = false;
+            if (!selection->moved || selection->last() == selection->first()) selection.reset();
+            break;
+        case MouseEventType::Leave:
+            selection->dragging = false;
+            if (!selection->moved || selection->last() == selection->first()) selection.reset();
+            break;
+        case MouseEventType::Cancel: selection.reset(); break;
+        default: return;
+        }
+        redraw = true;
+    }
+    // Peak-to-peak of a row's displayed trace over [a, b), when that span is in the rows last prepared.
+    std::optional<double> peakToPeak(size_t row, U64 a, U64 b) const {
+        if (row >= shown.size() || a < cachedFirst || b > cachedFirst + cachedValid || b <= a) return std::nullopt;
+        float low = INFINITY, high = -INFINITY;
+        for (U64 j = a - cachedFirst; j < b - cachedFirst && j < shown[row].size(); ++j) {
+            if (!std::isfinite(shown[row][j])) continue;
+            low = std::min(low, shown[row][j]);
+            high = std::max(high, shown[row][j]);
+        }
+        return low <= high ? std::optional<double>(double(high) - double(low)) : std::nullopt;
+    }
+    // S/W: adds the selection as a spindle or slow wave the detectors missed.
+    void addSelection(bool waves) {
+        const char *kind = waves ? waveKind : spindleKind;
+        const char *name = waves ? "slow wave" : "spindle";
+        if (!selection || selection->dragging) {
+            if (showEvents()) noteReview(jst::fmt::format("Drag across a missed {} on its row first", name));
+            return;
+        }
+        if (!(waves ? showSlowWaves() : showSpindles())) {
+            noteReview(jst::fmt::format("Turn on {} to add one", waves ? "Slow waves" : "Spindles"));
+            return;
+        }
+        if (!eventsCollected) {
+            noteReview("Wait for the event search to finish");
+            return;
+        }
+        const auto chosen = *selection;
+        if (chosen.row >= rows.size() || rows[chosen.row].kind != EEG::Kind::EEG) {
+            selection.reset();
+            noteReview("Events can be added on EEG rows only");
+            return;
+        }
+        const U64 a = chosen.first(), b = chosen.last();
+        const std::string row = rowLabel(chosen.row);
+        selection.reset();
+        // Exactly a detected event: accept it instead. Otherwise note any detected event it overlaps.
+        std::string overlap;
+        auto check = [&](const auto &found) {
+            for (const auto &c : found) {
+                if (c.display != chosen.row) continue;
+                if (c.first == a && c.length == b - a) {
+                    review.set(recordOf(c), EEG::Verdict::Accepted);
+                    overlap = "=";
+                    return;
+                }
+                if (overlap.empty() && c.first < b && c.first + c.length > a) {
+                    overlap = jst::fmt::format(" (overlaps a detected {} at {:.2f} s)", name, c.first / rate);
+                }
+            }
+        };
+        if (waves) check(waveFound);
+        else check(spindleFound);
+        if (overlap == "=") {
+            saveReview();
+            noteReview(jst::fmt::format("That {} was detected: accepted", name));
+            redraw = true;
+            return;
+        }
+        EEG::ReviewRecord r;
+        r.key = {kind, row, a, b - a};
+        auto f = [](double v, int digits) { return jst::fmt::format("{:.{}f}", v, digits); };
+        r.values = {{"Start", f(a / rate, 4)},
+                    {"End", f(b / rate, 4)},
+                    {"Duration", f((b - a) / rate, 4)},
+                    {"Stage", stageTextAt(a + (b - a) / 2)}};
+        if (auto ptp = peakToPeak(chosen.row, a, b)) r.values["PTP"] = f(*ptp, 3);
+        review.add(std::move(r));
+        saveReview();
+        regroup(waves, a);
+        reviewingWaves = waves;
+        noteReview(jst::fmt::format("Added a {} on {} at {:.2f} s{}", name, row, a / rate, overlap));
+        redraw = true;
+    }
+    // Delete/Backspace: removes the added event under the pointer.
+    void removeHovered() {
+        const U64 first = attribute<U64>(input, "eegFirstFrame"), stride = input.shape()[1];
+        if (display != "traces" || rows.empty() || mouseX < left || mouseX >= right || mouseY < top || mouseY >= bottom) {
+            if (showEvents()) noteReview("Point at an added event to remove it");
+            return;
+        }
+        const size_t row = std::min<size_t>(size_t((mouseY - top) * double(rows.size()) / double(bottom - top)), rows.size() - 1);
+        const auto found = manualAt(row, first + U64((mouseX - left) * double(stride) / double(right - left)));
+        if (!found) {
+            if (showEvents()) noteReview("Point at an added event to remove it");
+            return;
+        }
+        review.remove(found->key);
+        saveReview();
+        const bool waves = found->key.kind == waveKind;
+        regroup(waves, found->key.first + found->key.length / 2);
+        noteReview(jst::fmt::format("Removed the added {} on {} at {:.2f} s", waves ? "slow wave" : "spindle",
+                                    found->key.row, found->key.first / rate));
+        redraw = true;
+    }
+    // Added events: a span on their row with a full outline and a + mark; the group last stepped to is
+    // shaded more strongly.
+    void drawManual(U64 first, U64 valid, U64 stride, double rowHeight) {
+        auto ctx = context.get();
+        for (bool waves : {true, false}) {
+            if (!(waves ? showSlowWaves() : showSpindles())) continue;
+            const auto *current = currentGroup(waves ? waveTrack : spindleTrack, first, valid);
+            const auto &c = waves ? waveColor : spindleColor;
+            for (const auto &r : manualOf(waves)) {
+                const U64 end = r.key.first + r.key.length;
+                if (r.key.first >= first + valid || end <= first) continue;
+                const size_t row = rowIndex(r.key.row);
+                const double x0 = left + double(std::max(first, r.key.first) - first) * (right - left) / stride;
+                const double x1 = left + double(std::min(first + valid, end) - first) * (right - left) / stride;
+                const double y0 = top + row * rowHeight;
+                const bool chosen = current && r.key.first >= current->first && r.key.first < current->last;
+                ctx->fillColor(c.r, c.g, c.b, chosen ? .34 : .2);
+                ctx->fillRect(x0, y0, x1 - x0, rowHeight);
+                ctx->fillColor(c.r, c.g, c.b, .95);
+                ctx->fillRect(x0, y0 + 1, x1 - x0, 2);
+                ctx->fillRect(x0, y0 + rowHeight - 3, x1 - x0, 2);
+                if (r.key.first >= first) ctx->fillRect(x0, y0 + 1, 2, rowHeight - 2);
+                if (end <= first + valid) ctx->fillRect(x1 - 2, y0 + 1, 2, rowHeight - 2);
+                if (x1 - x0 > 12) {
+                    ctx->fillRect(x0 + 4, y0 + 8, 7, 2); // +
+                    ctx->fillRect(x0 + 6.5, y0 + 5.5, 2, 7);
+                }
+            }
+        }
+    }
+    // The span being selected: a light band on its row with edge lines.
+    void drawSelection(U64 first, U64 valid, U64 stride, double rowHeight) {
+        if (!selection || selection->row >= rows.size()) return;
+        const U64 a = selection->first(), b = selection->last();
+        if (a >= first + valid || b <= first) return;
+        auto ctx = context.get();
+        const double x0 = left + double(std::max(first, a) - first) * (right - left) / stride;
+        const double x1 = left + double(std::min(first + valid, b) - first) * (right - left) / stride;
+        const double y0 = top + selection->row * rowHeight;
+        ctx->fillColor(1, 1, 1, .14);
+        ctx->fillRect(x0, y0, x1 - x0, rowHeight);
+        ctx->fillColor(1, 1, 1, .8);
+        ctx->fillRect(x0, y0, 1, rowHeight);
+        ctx->fillRect(x1 - 1, y0, 1, rowHeight);
+    }
+    // "Selection  F3  12.30 – 13.10 s  ·  0.80 s  ·  N2  ·  S spindle, W slow wave, Esc cancels", or a
+    // shorter form that fits beside the time readout.
+    std::string selectionText() const {
+        const auto &sel = *selection;
+        const double a = sel.first() / rate, b = sel.last() / rate;
+        const std::string stage = stageTextAt(sel.first() + (sel.last() - sel.first()) / 2);
+        const std::string where = jst::fmt::format("{}  {:.2f} – {:.2f} s  ·  {:.2f} s{}", rowLabel(sel.row), a, b, b - a,
+                                                   stage.empty() ? "" : "  ·  " + stage);
+        if (sel.dragging) return "Selection  " + where;
+        const std::string forms[] = {"Selection  " + where + "  ·  S spindle, W slow wave, Esc cancels",
+                                     "Selection  " + where + "  ·  S, W or Esc", where + "  ·  S, W or Esc"};
+        for (const auto &form : forms) {
+            if (context->textWidth(form) <= width - 430 - 8) return form;
+        }
+        return forms[2];
     }
 
     bool showSpindles() const { return spindles && display == "traces" && !sourcePath.empty(); }
@@ -1410,9 +1698,9 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             waveFound = eventJob->slowWaves();
             eventBinWidth = EEG::spindleBinFrames(frames, rate);
             const auto spans = eventJob->staged() ? stageSpans : std::vector<EEG::StageSpan>{};
-            auto fill = [&](EventTrack &track, std::vector<EEG::SpindleGroup> groups, bool withN1) {
-                track.groups = std::move(groups);
-                track.bins = EEG::spindleDensity(track.groups, spans, frames, eventBinWidth, withN1);
+            // The density strips count detected events only; stepping also visits added ones (regroup).
+            auto fill = [&](EventTrack &track, const std::vector<EEG::SpindleGroup> &detected, bool withN1) {
+                track.bins = EEG::spindleDensity(detected, spans, frames, eventBinWidth, withN1);
                 // A fixed scale per recording, from bins searched for at least half their length, so
                 // a short final bin with one event does not set it.
                 double peak = 0;
@@ -1424,6 +1712,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             fill(spindleTrack, EEG::groupSpindles(spindleFound), true);
             fill(waveTrack, EEG::groupEvents(waveFound), false);
             eventsCollected = true;
+            regroup(false);
+            regroup(true);
         }
     }
     // The group last stepped to, while it is in the window.
@@ -1951,7 +2241,12 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             drawDensity(first, stride, waveDensityTop(), waveTrack, waveColor, "Slow osc.", "slow waves", "N2–N3");
         }
         const bool noted = !reviewNote.empty() && std::chrono::steady_clock::now() - reviewNoteAt < std::chrono::seconds(4);
-        if (!hovering && !overStrip && noted) {
+        // A selection takes the header (after a fresh note about it), over the hover readouts.
+        if (selection) {
+            if (noted) ctx->fillColor(1, .86, .45, 1);
+            label(ctx, 430, 25, noted ? reviewNote : selectionText());
+            ink();
+        } else if (!hovering && !overStrip && noted) {
             ctx->fillColor(1, .86, .45, 1);
             label(ctx, 430, 25, reviewNote);
             ink();
@@ -2008,8 +2303,10 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         if (eventJob) eventPercent = int(100 * eventJob->progress());
         if (showSlowWaves()) drawSlowWaves(first, valid, stride, rowHeight);
         if (showSpindles()) drawSpindles(first, valid, stride, rowHeight);
+        if (showEvents()) drawManual(first, valid, stride, rowHeight);
         if (showSlowWaves()) drawSigmaTicks(first, valid, stride, rowHeight);
         if (showEvents()) drawStaleReview(first, valid, stride, rowHeight);
+        drawSelection(first, valid, stride, rowHeight);
         for (size_t i = 0; i < rows.size(); ++i) {
             const auto *data = shown[i].data();
             double baseline = top + (i + .5) * rowHeight, offset = 0;
@@ -2104,7 +2401,34 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 line(ctx, mouseX, top, mouseX, bottom);
                 ctx->stroke();
                 ink();
-                if (const auto *sp = showSpindles() ? spindleAt(r, first + j) : nullptr) {
+                const auto added = selection ? std::nullopt : manualAt(r, first + j);
+                if (selection) {
+                    // the header shows the selection
+                } else if (added) {
+                    const bool wave = added->key.kind == waveKind;
+                    const auto &c = wave ? waveColor : spindleColor;
+                    ctx->fillColor(c.r, c.g, c.b, 1);
+                    const double a = added->key.first / rate, b = (added->key.first + added->key.length) / rate;
+                    auto ptp = added->values.find("PTP");
+                    const std::string amplitude =
+                        ptp != added->values.end() && !ptp->second.empty()
+                            ? jst::fmt::format("  ·  {:.0f} µV p-p", std::atof(ptp->second.c_str()))
+                            : "";
+                    const std::string forms[] = {
+                        jst::fmt::format("Added {}  {}  {:.2f} – {:.2f} s  ·  {:.2f} s{}  ·  Delete removes",
+                                         wave ? "slow wave" : "spindle", rows[r].label, a, b, b - a, amplitude),
+                        jst::fmt::format("Added {}  {}  {:.2f} – {:.2f} s{}", wave ? "slow wave" : "spindle",
+                                         rows[r].label, a, b, amplitude),
+                        jst::fmt::format("Added {}  {:.2f} s", wave ? "SO" : "spindle", a)};
+                    std::string text = forms[2];
+                    for (const auto &form : forms) {
+                        if (ctx->textWidth(form) <= width - 430 - 8) {
+                            text = form;
+                            break;
+                        }
+                    }
+                    label(ctx, 430, 25, text);
+                } else if (const auto *sp = showSpindles() ? spindleAt(r, first + j) : nullptr) {
                     const auto &c = spindleColor;
                     ctx->fillColor(c.r, c.g, c.b, 1);
                     label(ctx, 430, 25,

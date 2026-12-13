@@ -491,9 +491,38 @@ int main(int argc, char **argv) {
             std::string line;
             size_t rows = 0;
             std::getline(in, line);
-            const bool header = line.starts_with("Kind,Row,Status,Start");
+            const bool header = line.starts_with("Kind,Row,Status,Source,Start");
             while (std::getline(in, line)) rows += !line.empty();
             check(header && rows == 4, "the review file lists every current event and the stale decision");
+        }
+        {
+            // Events added by hand: accepted rows with Source "manual", kept as decisions on no detected event.
+            ReviewStore added;
+            added.load(dir / "night-review.csv");
+            auto missed = record("Spindle", "C3, left", 350, 80);
+            missed.values["PTP"] = "41.500";
+            added.add(missed);
+            const auto *found = added.find(missed.key);
+            check(found && isManual(*found) && found->verdict == Verdict::Accepted && added.manual().size() == 1 &&
+                      !isManual(*added.find(a.key)),
+                  "an added event is an accepted record marked manual");
+            check(added.save(dir / "night-review.csv", {a, b, c}).empty(), "a review with an added event saves");
+            ReviewStore reloaded;
+            reloaded.load(dir / "night-review.csv");
+            const auto manual = reloaded.manual();
+            check(manual.size() == 1 && manual[0].key == missed.key && manual[0].values.at("PTP") == "41.500" &&
+                      reloaded.stale({a.key, b.key, c.key}).size() == 2 && reloaded.verdict(a.key) == Verdict::Accepted,
+                  "an added event reloads with its measurements and is not taken for a detected one");
+            check(reloaded.remove(missed.key) && reloaded.manual().empty() && !reloaded.remove(missed.key),
+                  "an added event can be removed");
+            // A review file from before the Source column still loads, with no added events.
+            std::ofstream(dir / "old-review.csv")
+                << "Kind,Row,Status,Start,End,StartFrame,LengthFrames\nSpindle,C4,accepted,2.1,3.0,210,90\n";
+            ReviewStore old;
+            check(old.load(dir / "old-review.csv").empty() && old.verdict(b.key) == Verdict::Accepted && old.manual().empty(),
+                  "a review file without the Source column loads");
+            // Put the earlier review back for the export checks below.
+            check(store.save(dir / "night-review.csv", {a, b, c}).empty(), "the earlier review saves again");
         }
         const auto merged = mergeMarkers({{"Spindle accepted", 200, 100}, {"Spindle accepted", 250, 100},
                                           {"Spindle accepted", 600, 50}, {"Slow wave accepted", 210, 100}});

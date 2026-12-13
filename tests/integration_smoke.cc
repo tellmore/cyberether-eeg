@@ -362,6 +362,56 @@ int main(int argc, char** argv) try {
         for(int i=0;i<40;++i){ ok(instance->present(),"present reopened"); std::this_thread::sleep_for(std::chrono::milliseconds(25)); }
         key(KeyCode::E);
         require(occurrences(slurp(reviewedVmrk),"=Comment,Spindle accepted,")==1, "reopening the recording restores the review");
+        // Adding a missed spindle: in the 10-20 s window (x = 84 + (t - 10) / 10 * 1166) a drag on the Cz
+        // row from 15.0 s (x 667) to 16.0 s (x 784) selects that span and S adds it as a spindle. It is
+        // drawn with a full outline (orange along the row top, y 172, where detected spindles have
+        // none), saved as a manual row, stepped to by Shift+N and exported as "Spindle added"; Delete
+        // over it removes it.
+        ok(graph->blockReconfigure("recording", {{"startSeconds",F64{10}}}), "seek 10 s to add a spindle");
+        compute();
+        for(int i=0;i<3;++i){ ok(instance->present(),"present before adding"); compute(); }
+        require(!orangeAt(capture("-before-adding"),720,172), "no outline where the missed spindle will be added");
+        auto mouse=[&](MouseEventType type,double x,double y){
+            surface->pushInputEvent(MouseEvent{.type=type,.button=MouseButton::Left,.position={float(x/1280),float(y/720)}});
+            for(int i=0;i<2;++i){ ok(instance->present(),"present mouse"); compute(); } };
+        mouse(MouseEventType::Click,667,400);
+        mouse(MouseEventType::Move,730,400);
+        mouse(MouseEventType::Move,784,400);
+        mouse(MouseEventType::Release,784,400);
+        {
+            auto sel=capture("-selection");
+            auto p=&sel[(300*1280+720)*4], q=&sel[(300*1280+560)*4];
+            require(p[0]>q[0]+15 && p[1]>q[1]+15 && p[2]>q[2]+15, "the dragged span is highlighted on its row");
+        }
+        key(KeyCode::S);
+        auto added=capture("-added");
+        require(orangeAt(added,720,172) && orangeAt(added,720,657), "the added spindle is outlined on its row");
+        csv=slurp(reviewCsv);
+        require(occurrences(csv,",accepted,manual,")==1 && occurrences(csv,"\nSpindle,Cz,")==5,
+                "the added spindle is saved as a manual row beside the detected ones");
+        // The selection is gone: a second S adds nothing.
+        key(KeyCode::S);
+        require(occurrences(slurp(reviewCsv),",manual,")==1, "S without a selection adds nothing");
+        // From the start, Shift+N visits the 12.3 s spindle, then the added one (15.0-16.0 s, centred:
+        // first frame 15.5 * 250 - 1250 = 2625).
+        ok(graph->blockReconfigure("recording", {{"startSeconds",F64{0}}}), "seek start to step to the added spindle");
+        compute();
+        shiftKey(KeyCode::N);
+        require(centredOn(12.3), "Shift+N centres the first detected spindle");
+        shiftKey(KeyCode::N);
+        require(std::abs(double(frameNow())-2625)<=3, "Shift+N then centres the added spindle");
+        std::filesystem::remove(reviewedVmrk);
+        key(KeyCode::E);
+        {
+            const auto vmrk=slurp(reviewedVmrk);
+            require(occurrences(vmrk,"=Comment,Spindle added,3751,")==1 && occurrences(vmrk,"=Comment,Spindle accepted,")==1,
+                    "E exports the added spindle as its own marker");
+        }
+        // Window 10.5-20.5 s: the added spindle spans x 609..725. Delete with the pointer on it removes it.
+        mouse(MouseEventType::Move,660,400);
+        key(KeyCode::Delete);
+        require(occurrences(slurp(reviewCsv),",manual,")==0, "Delete removes the added spindle under the pointer");
+        require(!orangeAt(capture("-removed"),660,172), "the removed spindle is no longer drawn");
         ok(graph->blockReconfigure("recording", {{"startSeconds",F64{10}}}), "seek back to 10 s for the last checks");
         compute();
         ok(graph->blockReconfigure("traces", {{"spindles",false}}), "spindles off");
@@ -397,7 +447,7 @@ int main(int argc, char** argv) try {
     require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==10000, "resized overview click centres the window");
     ok(instance->stop(), "stop");
     ok(instance->destroy(), "destroy");
-    std::cout << "PASS: plugin, calibration, traces, event timing, hypnogram, spindle candidates, slow oscillations, event review, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
+    std::cout << "PASS: plugin, calibration, traces, event timing, hypnogram, spindle candidates, slow oscillations, event review, added events, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
 #ifdef _WIN32
     // CyberEther 2.0.0 destroys its Vulkan backend in jetstream.dll's DLL shutdown, after the NVIDIA
     // driver has detached, and crashes with 0xC0000005. Everything above has already been torn down

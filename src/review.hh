@@ -6,6 +6,10 @@
 // A decision is keyed by event kind, row label and the event's exact start and length in recording
 // frames. The detectors are deterministic, so with the same montage every decision finds its event
 // again; decisions whose event is no longer detected are kept in the file (and returned by stale()).
+//
+// Events the detectors missed can be added by hand: they are accepted rows with Source "manual", so a
+// version without manual events reads them as accepted decisions whose event is no longer detected,
+// keeps them and exports them.
 #include <algorithm>
 #include <cctype>
 #include <compare>
@@ -40,10 +44,16 @@ struct ReviewRecord {
     std::map<std::string, std::string> values;
 };
 
+// Whether a record is an event added by hand rather than a decision on a detected one.
+inline bool isManual(const ReviewRecord &record) {
+    auto it = record.values.find("Source");
+    return it != record.values.end() && it->second == "manual";
+}
+
 // Column order of the review file. StartFrame and LengthFrames identify the event; the rest describe it.
 inline const std::vector<std::string> &reviewColumns() {
     static const std::vector<std::string> columns{
-        "Kind",     "Row",         "Status",      "Start",   "End",        "Duration",   "Stage",
+        "Kind",     "Row",         "Status",      "Source",  "Start",   "End",        "Duration",   "Stage",
         "Frequency", "Amplitude",  "RelPower",    "NegPeak", "MidCrossing", "PosPeak",   "ValNegPeak",
         "ValPosPeak", "PTP",       "Slope",       "SigmaPeak", "PhaseAtSigmaPeak", "ndPAC", "Spindle",
         "StartFrame", "LengthFrames"};
@@ -147,6 +157,24 @@ class ReviewStore {
         }
         record.verdict = v;
         decided[record.key] = std::move(record);
+    }
+    // Adds an event marked by hand (accepted, Source "manual").
+    void add(ReviewRecord record) {
+        record.values["Source"] = "manual";
+        set(std::move(record), Verdict::Accepted);
+    }
+    bool remove(const ReviewKey &key) { return decided.erase(key) > 0; }
+    const ReviewRecord *find(const ReviewKey &key) const {
+        auto it = decided.find(key);
+        return it == decided.end() ? nullptr : &it->second;
+    }
+    // The events added by hand, in key order.
+    std::vector<ReviewRecord> manual() const {
+        std::vector<ReviewRecord> out;
+        for (const auto &[key, record] : decided) {
+            if (isManual(record)) out.push_back(record);
+        }
+        return out;
     }
     bool empty() const { return decided.empty(); }
     // Decisions whose event is not among `current`.
