@@ -34,6 +34,10 @@ struct TraceControls {
     std::string summaryEvents = "reviewed";
     std::string summaryStage = "n2n3";
     std::string summaryPage = "tables";
+    std::string epochEvents;
+    F64 epochStart = -0.2, epochEnd = 0.8, baselineStart = -0.2, baselineEnd = 0;
+    F64 rejectUV = 150;
+    std::string epochPage = "rows";
 };
 namespace Blocks {
 struct BrainVision : Block::Config, RecordingControls {
@@ -51,7 +55,8 @@ struct Traces : Block::Config, TraceControls {
     JST_BLOCK_PARAMS(channels, spanUV, center, waterfall, allChannels, filter, highpassHz, lowpassHz,
                      notch, events, display, maxHz, bandGuides,
                      estimator, scale, montage, eogSpanUV, emgSpanUV, negativeUp, overview, hypnogram, spindles,
-                     slowWaves, summaryEvents, summaryStage, summaryPage);
+                     slowWaves, summaryEvents, summaryStage, summaryPage, epochEvents, epochStart, epochEnd,
+                     baselineStart, baselineEnd, rejectUV, epochPage);
     JST_BLOCK_DESCRIPTION("EEG Trace View", "Stacked EEG waveforms and recording events.",
                           "Select channels in display order. Expand the view and hover for calibrated "
                           "sample values. Each row spans the configured voltage range.")
@@ -67,7 +72,8 @@ struct Traces : Module::Config, TraceControls {
     JST_MODULE_PARAMS(channels, spanUV, center, waterfall, allChannels, filter, highpassHz, lowpassHz,
                       notch, events, display, maxHz, bandGuides,
                       estimator, scale, montage, eogSpanUV, emgSpanUV, negativeUp, overview, hypnogram, spindles,
-                     slowWaves, summaryEvents, summaryStage, summaryPage);
+                     slowWaves, summaryEvents, summaryStage, summaryPage, epochEvents, epochStart, epochEnd,
+                     baselineStart, baselineEnd, rejectUV, epochPage);
 };
 } // namespace Modules
 } // namespace Jetstream

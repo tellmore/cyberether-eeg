@@ -8,6 +8,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <iostream>
 #include <thread>
@@ -492,6 +493,64 @@ int main(int argc, char** argv) try {
         tensor=state("recording").outputs.at("signal").tensor;
         surface=state("traces").surfaces.at(0);
     }
+    // Epoch average (100 s Fz/Pz at 250 Hz, 32 stimuli alternating S  1 and S  2; two S  1 epochs
+    // hold a 400 µV artefact): with every marker taken, S  1 keeps 14 of 16 epochs and peaks at
+    // +0.3 s on Pz (10 µV), S  2 keeps 16 and dips at +0.17 s; E writes the averages and the GFP.
+    {
+        const auto savedChannels=std::any_cast<std::string>(state("traces").config.at("channels"));
+        const auto savedFilter=std::any_cast<std::string>(state("traces").config.at("filter"));
+        std::string erp=argv[3];
+        erp.replace(erp.rfind("synthetic.vhdr"),14,"synthetic-erp.vhdr");
+        ok(graph->blockReconfigure("recording", {{"filepath",erp}}), "open ERP recording");
+        compute();
+        tensor=state("recording").outputs.at("signal").tensor;
+        surface=state("traces").surfaces.at(0);
+        ok(graph->blockReconfigure("traces", {{"channels",std::string("Fz,Pz")},{"filter",std::string("raw")},
+                                              {"display",std::string("epochs")}}), "epoch average");
+        for(int i=0;i<40;++i){ ok(instance->present(),"present epochs"); std::this_thread::sleep_for(std::chrono::milliseconds(25)); }
+        const auto folder=std::filesystem::path(erp).parent_path();
+        const auto epochsCsv=folder/"synthetic-erp-epochs.csv";
+        std::filesystem::remove(epochsCsv);
+        key(KeyCode::E);
+        std::map<std::string,std::vector<std::pair<double,double>>> curves; // "condition|row" -> (time, mean)
+        std::map<std::string,std::pair<int,int>> counts;                   // condition -> (n, rejected)
+        {
+            std::ifstream in(epochsCsv);
+            std::string line;
+            std::getline(in, line);
+            require(line=="Condition,Row,N,Rejected,Time,Mean,SD,SEM", "epoch CSV header");
+            while(std::getline(in, line)){
+                std::vector<std::string> f;
+                std::stringstream fields(line);
+                for(std::string x; std::getline(fields, x, ',');) f.push_back(x);
+                if(f.size()<6) continue;
+                curves[f[0]+"|"+f[1]].push_back({std::stod(f[4]),std::stod(f[5])});
+                counts[f[0]]={std::stoi(f[2]),std::stoi(f[3])};
+            }
+        }
+        auto extreme=[&](const std::string& curve,bool highest){
+            const auto& c=curves[curve];
+            auto it=std::max_element(c.begin(),c.end(),[&](auto a,auto b){ return highest ? a.second<b.second : a.second>b.second; });
+            return it==c.end() ? std::pair<double,double>{NAN,NAN} : *it;
+        };
+        require(counts["S  1"]==std::pair<int,int>{14,2} && counts["S  2"]==std::pair<int,int>{16,0},
+                "epochs with the artefact are rejected, the others kept");
+        require(curves["S  1|Pz"].size()==251 && std::abs(curves["S  1|Pz"].front().first+0.2)<1e-9, "epochs run from -0.2 to 0.8 s");
+        const auto p3=extreme("S  1|Pz",true), n1=extreme("S  2|Pz",false);
+        require(std::abs(p3.first-0.3)<=0.03 && p3.second>7 && p3.second<14, "S  1 averages to its 300 ms peak");
+        require(std::abs(n1.first-0.17)<=0.03 && n1.second<-5, "S  2 averages to its 170 ms dip");
+        require(!curves["S  1|GFP"].empty(), "the global field power is saved");
+        capture("-epochs");
+        ok(graph->blockReconfigure("traces", {{"epochPage",std::string("butterfly")}}), "butterfly page");
+        for(int i=0;i<4;++i) ok(instance->present(),"present butterfly");
+        capture("-butterfly");
+        ok(graph->blockReconfigure("traces", {{"display",std::string("traces")},{"epochPage",std::string("rows")},
+                                              {"channels",savedChannels},{"filter",savedFilter}}), "back to traces");
+        ok(graph->blockReconfigure("recording", {{"filepath",std::string(argv[3])}}), "reopen synthetic recording");
+        compute();
+        tensor=state("recording").outputs.at("signal").tensor;
+        surface=state("traces").surfaces.at(0);
+    }
     // A 2x (Retina/HiDPI) node of 1280 x 720 points: the surface follows the framebuffer size and
     // the layout is unchanged in points, so every coordinate doubles in pixels.
     SurfaceEvent resize;
@@ -516,7 +575,7 @@ int main(int argc, char** argv) try {
     require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==10000, "resized overview click centres the window");
     ok(instance->stop(), "stop");
     ok(instance->destroy(), "destroy");
-    std::cout << "PASS: plugin, calibration, traces, event timing, hypnogram, spindle candidates, slow oscillations, event review, added events, sleep event summary and averages, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
+    std::cout << "PASS: plugin, calibration, traces, event timing, hypnogram, spindle candidates, slow oscillations, event review, added events, sleep event summary and averages, epoch average, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
 #ifdef _WIN32
     // CyberEther 2.0.0 destroys its Vulkan backend in jetstream.dll's DLL shutdown, after the NVIDIA
     // driver has detached, and crashes with 0xC0000005. Everything above has already been torn down

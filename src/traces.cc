@@ -23,6 +23,7 @@
 #include "spindles.hh"
 #include "summary.hh"
 #include "averages.hh"
+#include "epochs.hh"
 #include <bit>
 #include <array>
 #include <map>
@@ -57,6 +58,15 @@ constexpr int densityHeight = 28, densityShift = 36;
 void line(EEG::Canvas* ctx, double x, double y, double x2, double y2) {
     ctx->moveTo(x, y);
     ctx->lineTo(x2, y2);
+}
+// Strokes the outline of a rectangle in the current stroke colour.
+void outline(EEG::Canvas* ctx, double x, double y, double w, double h) {
+    ctx->moveTo(x, y);
+    ctx->lineTo(x + w, y);
+    ctx->lineTo(x + w, y + h);
+    ctx->lineTo(x, y + h);
+    ctx->lineTo(x, y);
+    ctx->stroke();
 }
 void label(EEG::Canvas* ctx, double x, double y, const std::string& value) {
     ctx->text(x, y, value);
@@ -149,6 +159,12 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     std::unique_ptr<EEG::WindowJob> windowJob;
     std::vector<EEG::ReviewKey> windowJobKeys; // windowJob's requests, in order
     std::string windowsFor;                    // the eventKey of the events they belong to
+    // Epoch average: one background job per settings key; its results once finished.
+    std::unique_ptr<EEG::EpochJob> epochJob;
+    std::string epochKey;
+    std::vector<EEG::ConditionAverage> epochResults;
+    std::string epochError, epochNote; // epochNote: conditions left out
+    int epochExpanded = -1;            // rows page: the tile shown alone
     std::vector<U64> positions, lengths, eventChannels;
     std::vector<size_t> selected, averaged; // channels read by rows; channels in the common average
     // The view is laid out in points (width x height) and drawn at pixelScale device pixels per
@@ -442,6 +458,14 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 jumpToEvent(forward);
             }
         };
+        if (display == "epochs") {
+            if (key == KeyCode::E) exportEpochs();
+            if (key == KeyCode::Escape && epochExpanded >= 0) {
+                epochExpanded = -1;
+                redraw = true;
+            }
+            return;
+        }
         if (display == "summary") {
             if (key == KeyCode::E) {
                 if (summaryPage == "waveforms") exportAverages();
@@ -591,8 +615,23 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             }
         }
         const auto &c = *candidate();
-        if (c.display != "traces" && c.display != "waterfall" && c.display != "psd" && c.display != "summary") {
-            JST_ERROR("[EEG] Display must be traces, waterfall, psd or summary.");
+        if (c.display != "traces" && c.display != "waterfall" && c.display != "psd" && c.display != "summary" &&
+            c.display != "epochs") {
+            JST_ERROR("[EEG] Display must be traces, waterfall, psd, summary or epochs.");
+            return Result::ERROR;
+        }
+        for (double v : {c.epochStart, c.epochEnd, c.baselineStart, c.baselineEnd, c.rejectUV}) {
+            if (!std::isfinite(v)) {
+                JST_ERROR("[EEG] Epoch settings must be finite numbers.");
+                return Result::ERROR;
+            }
+        }
+        if (c.epochEnd <= c.epochStart || c.epochEnd - c.epochStart > 60) {
+            JST_ERROR("[EEG] The epoch must end after it starts, and last at most 60 s.");
+            return Result::ERROR;
+        }
+        if (c.baselineEnd < c.baselineStart || c.rejectUV < 0) {
+            JST_ERROR("[EEG] The baseline must end at or after its start, and Reject above must not be negative.");
             return Result::ERROR;
         }
         if (!std::isfinite(c.maxHz) || c.maxHz <= 0) {
@@ -720,6 +759,14 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         summaryEvents = candidate()->summaryEvents;
         summaryStage = candidate()->summaryStage;
         summaryPage = candidate()->summaryPage;
+        epochEvents = candidate()->epochEvents;
+        epochStart = candidate()->epochStart;
+        epochEnd = candidate()->epochEnd;
+        baselineStart = candidate()->baselineStart;
+        baselineEnd = candidate()->baselineEnd;
+        rejectUV = candidate()->rejectUV;
+        if (epochPage != candidate()->epochPage) epochExpanded = -1;
+        epochPage = candidate()->epochPage;
         estimator = candidate()->estimator;
         scale = candidate()->scale;
         bandGuides = candidate()->bandGuides;
@@ -791,6 +838,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     Result destroy() override {
         overviewJob.reset(); // stops and joins the worker
         eventJob.reset();
+        windowJob.reset();
+        epochJob.reset();
         if (render()) {
             if (renderSurface) JST_CHECK(render()->unbind(renderSurface));
             if (imageComponent) JST_CHECK(render()->unbind(imageComponent));
@@ -840,6 +889,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 const double x = click->position.x * width, y = click->position.y * height;
                 if (display == "waterfall") {
                     clickWaterfall(x, y);
+                } else if (display == "epochs") {
+                    clickEpochs(x, y);
                 } else if (overStrips(x, y)) {
                     // Centre the window on the clicked time (paging then snaps to its epoch).
                     const double t = (x - left) / (right - left) * double(frames) / rate;
@@ -860,8 +911,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         if (showOverview() && overviewJob && overviewJob->done() != overviewImageDone) {
             redraw = true; // new overview columns arrived
         }
-        if (windowJob) {
-            redraw = true; // summary averages: event windows being read
+        if (windowJob || epochJob) {
+            redraw = true; // summary averages or epochs being read
         }
         if (showEvents() && eventJob && !eventsCollected &&
             (eventJob->finished() || int(100 * eventJob->progress()) != eventPercent)) {
@@ -2182,6 +2233,398 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         if (error) noteReview("Averages not saved: " + error.message());
         else noteReview(jst::fmt::format("Saved {} average samples to {}", written, path.filename().string()));
     }
+    // --- Epoch average ---------------------------------------------------------------------------
+    EEG::EpochSpec epochSpec() const {
+        return {epochStart, epochEnd, baselineStart, baselineEnd, rejectUV};
+    }
+    // The conditions to average: the chosen markers (or all but stages and segments) grouped by
+    // label, in label order, at most eight.
+    std::vector<EEG::EpochCondition> epochConditions(std::string &note) const {
+        const auto chosen = EEG::markerFilter(epochEvents, eventTypes, eventDescriptions, eventNames);
+        std::vector<EEG::EpochCondition> all;
+        for (size_t i = 0; i < positions.size(); ++i) {
+            if (!chosen[i] || eventTypes[i] == "New Segment" || eventStages[i] != EEG::Stage::None) continue;
+            const auto name = eventText(i);
+            auto it = std::find_if(all.begin(), all.end(), [&](const auto &c) { return c.name == name; });
+            if (it == all.end()) {
+                all.push_back({name, {}});
+                it = all.end() - 1;
+            }
+            it->onsets.push_back(positions[i]);
+        }
+        std::stable_sort(all.begin(), all.end(), [](const auto &a, const auto &b) { return a.name < b.name; });
+        note.clear();
+        if (all.size() > 8) {
+            note = jst::fmt::format("{} more labels left out: choose them in Epoch events", all.size() - 8);
+            all.resize(8);
+        }
+        return all;
+    }
+    // Starts a job whenever rows, filters, events or epoch settings change; collects its results.
+    void ensureEpochs() {
+        if (sourcePath.empty()) return;
+        const auto spec = epochSpec();
+        const std::string key = jst::fmt::format("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}", channels, filter, highpassHz, lowpassHz,
+                                                 notch, epochEvents, spec.startS, spec.endS, spec.baselineStartS,
+                                                 spec.baselineEndS, spec.rejectUV);
+        if (key != epochKey) {
+            epochKey = key;
+            epochJob.reset();
+            epochResults.clear();
+            epochError.clear();
+            auto conditions = epochConditions(epochNote);
+            if (conditions.empty() || rows.empty()) return;
+            std::vector<EEG::FilterSpec> filters;
+            std::vector<bool> rejects;
+            for (const auto &row : rows) {
+                filters.push_back(EEG::presetFilter(filter, row.kind, customFilter()));
+                rejects.push_back(row.kind == EEG::Kind::EEG);
+            }
+            epochJob = std::make_unique<EEG::EpochJob>(sourcePath, rows, averaged, std::move(filters), std::move(rejects),
+                                                       std::move(conditions), spec);
+        }
+        if (epochJob && epochJob->finished()) {
+            epochError = epochJob->error();
+            epochResults = epochJob->results();
+            epochJob.reset();
+            redraw = true;
+        }
+    }
+    // Tiles of the rows page, in reading order, about twice as wide as high.
+    std::vector<std::array<double, 4>> epochTiles() const {
+        std::vector<std::array<double, 4>> tiles;
+        const double x0 = left, x1 = right, y0 = plotTop + 14, y1 = bottom;
+        if (epochExpanded >= 0) {
+            tiles.push_back({x0, y0, x1, y1});
+            return tiles;
+        }
+        const size_t n = rows.size();
+        if (!n) return tiles;
+        const size_t columns = std::clamp<size_t>(size_t(std::lround(std::sqrt(double(n) * (x1 - x0) / (2 * (y1 - y0))))), 1, n);
+        const size_t lines = (n + columns - 1) / columns;
+        const double w = (x1 - x0) / double(columns), h = (y1 - y0) / double(lines);
+        for (size_t i = 0; i < n; ++i) {
+            const double x = x0 + double(i % columns) * w, y = y0 + double(i / columns) * h;
+            tiles.push_back({x + 3, y + 3, x + w - 3, y + h - 3});
+        }
+        return tiles;
+    }
+    // A µV limit for the averages shown: the largest |mean| ± SEM, rounded up to 1, 2 or 5 × 10^k.
+    double epochLimit(const std::vector<size_t> &shownRows) const {
+        double peak = 0;
+        for (const auto &c : epochResults) {
+            for (size_t r : shownRows) {
+                if (r >= c.rows.size() || !c.rows[r].n) continue;
+                const auto &a = c.rows[r];
+                for (size_t i = 0; i < a.mean.size(); ++i) {
+                    peak = std::max(peak, std::abs(a.mean[i]) + (std::isfinite(a.sem[i]) ? a.sem[i] : 0));
+                }
+            }
+        }
+        return niceCeiling(peak);
+    }
+    static double niceCeiling(double v) {
+        if (!(v > 0)) return 1;
+        const double p = std::pow(10, std::floor(std::log10(v)));
+        for (double m : {1.0, 2.0, 5.0, 10.0}) {
+            if (v <= m * p * (1 + 1e-9)) return m * p;
+        }
+        return 10 * p;
+    }
+    // One row's averages in a tile: the zero and event lines, a ±SEM band and the mean of each
+    // condition; with axes, time and µV labels.
+    void drawEpochTile(const std::array<double, 4> &tile, size_t r, double limit, bool axes) {
+        auto ctx = context.get();
+        const auto spec = epochSpec();
+        const double x0 = tile[0] + (axes ? 40 : 0), x1 = tile[2], y0 = tile[1], y1 = tile[3] - (axes ? 22 : 0);
+        const double polarity = negativeUp ? -1 : 1;
+        auto fx = [&](double t) { return x0 + (x1 - x0) * (t - spec.startS) / (spec.endS - spec.startS); };
+        auto fy = [&](double v) { return (y0 + y1) / 2 - polarity * v / limit * (y1 - y0) / 2; };
+        ctx->strokeColor(.16, .22, .25, 1);
+        outline(ctx, x0, y0, x1 - x0, y1 - y0);
+        ctx->strokeColor(.30, .38, .42, 1);
+        line(ctx, x0, fy(0), x1, fy(0));
+        if (spec.startS < 0 && spec.endS > 0) line(ctx, fx(0), y0, fx(0), y1);
+        ctx->stroke();
+        if (axes) {
+            ctx->fillColor(.62, .68, .72, 1);
+            for (double v : {-limit, -limit / 2, 0.0, limit / 2, limit}) {
+                const auto text = jst::fmt::format("{:g}", v);
+                ctx->text(x0 - 6 - ctx->textWidth(text, true), fy(v) + 4, text, true);
+            }
+            const double step = majorStep(spec.endS - spec.startS) / 2;
+            ctx->strokeColor(.20, .28, .31, 1);
+            for (double t = std::ceil(spec.startS / step - 1e-9) * step; t <= spec.endS + 1e-9; t += step) {
+                line(ctx, fx(t), y1, fx(t), y1 + 4);
+                const auto text = jst::fmt::format("{:g}", std::abs(t) < 1e-9 ? 0.0 : t);
+                ctx->text(fx(t) - ctx->textWidth(text, true) / 2, y1 + 16, text, true);
+            }
+            ctx->stroke();
+        }
+        ctx->save();
+        ctx->clip(x0, y0, x1 - x0, y1 - y0);
+        const double rate0 = rate;
+        auto xs = [&](size_t i) { return fx((double(spec.first(rate0)) + double(i)) / rate0); };
+        for (size_t c = 0; c < epochResults.size(); ++c) {
+            if (r >= epochResults[c].rows.size()) continue;
+            const auto &a = epochResults[c].rows[r];
+            if (a.n < 2) continue;
+            const auto col = rowColor(c);
+            ctx->fillColor(col.r, col.g, col.b, .18);
+            const double w = (x1 - x0) / double(std::max<size_t>(a.mean.size() - 1, 1));
+            for (size_t i = 0; i < a.mean.size(); ++i) {
+                const double top = fy(a.mean[i] + polarity * a.sem[i]), low = fy(a.mean[i] - polarity * a.sem[i]);
+                ctx->fillRect(xs(i) - w / 2, std::min(top, low), w, std::abs(low - top));
+            }
+        }
+        for (size_t c = 0; c < epochResults.size(); ++c) {
+            if (r >= epochResults[c].rows.size()) continue;
+            const auto &a = epochResults[c].rows[r];
+            if (!a.n) continue;
+            const auto col = rowColor(c);
+            ctx->strokeColor(col.r, col.g, col.b, 1);
+            for (size_t i = 0; i < a.mean.size(); ++i) {
+                if (i) ctx->lineTo(xs(i), fy(a.mean[i]));
+                else ctx->moveTo(xs(i), fy(a.mean[i]));
+            }
+            ctx->stroke();
+        }
+        ctx->restore();
+        ctx->fillColor(.85, .90, .92, 1);
+        ctx->text(x0 + 4, y0 + 13, rows[r].label, !axes);
+    }
+    // The butterfly page: per condition, every row's average in the condition's colour over the
+    // global field power.
+    void drawButterfly(double limit) {
+        auto ctx = context.get();
+        const auto spec = epochSpec();
+        const size_t n = std::max<size_t>(epochResults.size(), 1), columns = std::min<size_t>(n, 4);
+        const size_t lines = (n + columns - 1) / columns;
+        const double x0 = left, y0 = plotTop + 14, w = (right - x0) / double(columns), h = (bottom - y0) / double(lines);
+        const double polarity = negativeUp ? -1 : 1;
+        double gfpTop = 0;
+        for (const auto &c : epochResults) {
+            for (double g : c.gfp) gfpTop = std::max(gfpTop, g);
+        }
+        gfpTop = niceCeiling(gfpTop);
+        for (size_t c = 0; c < epochResults.size(); ++c) {
+            const auto &cond = epochResults[c];
+            const double px0 = x0 + double(c % columns) * w + 40, px1 = x0 + double(c % columns + 1) * w - 12;
+            const double py0 = y0 + double(c / columns) * h + 4, py1 = py0 + (h - 40) * 0.68, gy0 = py1 + 8, gy1 = py0 + h - 40;
+            auto fx = [&](double t) { return px0 + (px1 - px0) * (t - spec.startS) / (spec.endS - spec.startS); };
+            auto fy = [&](double v) { return (py0 + py1) / 2 - polarity * v / limit * (py1 - py0) / 2; };
+            auto gy = [&](double v) { return gy1 - v / gfpTop * (gy1 - gy0); };
+            const auto col = rowColor(c);
+            ctx->strokeColor(.16, .22, .25, 1);
+            outline(ctx, px0, py0, px1 - px0, py1 - py0);
+            outline(ctx, px0, gy0, px1 - px0, gy1 - gy0);
+            ctx->strokeColor(.30, .38, .42, 1);
+            line(ctx, px0, fy(0), px1, fy(0));
+            if (spec.startS < 0 && spec.endS > 0) {
+                line(ctx, fx(0), py0, fx(0), py1);
+                line(ctx, fx(0), gy0, fx(0), gy1);
+            }
+            ctx->stroke();
+            ctx->fillColor(.62, .68, .72, 1);
+            for (double v : {-limit, 0.0, limit}) {
+                const auto text = jst::fmt::format("{:g}", v);
+                ctx->text(px0 - 6 - ctx->textWidth(text, true), fy(v) + 4, text, true);
+            }
+            ctx->text(px0 - 6 - ctx->textWidth("GFP", true), (gy0 + gy1) / 2 + 4, "GFP", true);
+            const auto topText = jst::fmt::format("{:g}", gfpTop);
+            ctx->text(px0 - 6 - ctx->textWidth(topText, true), gy0 + 8, topText, true);
+            const double step = majorStep(spec.endS - spec.startS) / 2;
+            for (double t = std::ceil(spec.startS / step - 1e-9) * step; t <= spec.endS + 1e-9; t += step) {
+                const auto text = jst::fmt::format("{:g}", std::abs(t) < 1e-9 ? 0.0 : t);
+                ctx->text(fx(t) - ctx->textWidth(text, true) / 2, gy1 + 15, text, true);
+            }
+            ctx->fillColor(col.r, col.g, col.b, 1);
+            ctx->text(px0 + 4, py0 + 15, jst::fmt::format("{}  ·  n {}", cond.name, cond.kept));
+            if (!cond.kept) continue;
+            auto xs = [&](size_t i) { return fx((double(spec.first(rate)) + double(i)) / rate); };
+            ctx->save();
+            ctx->clip(px0, py0, px1 - px0, py1 - py0);
+            ctx->strokeColor(col.r, col.g, col.b, .55);
+            for (const auto &a : cond.rows) {
+                for (size_t i = 0; i < a.mean.size(); ++i) {
+                    if (i) ctx->lineTo(xs(i), fy(a.mean[i]));
+                    else ctx->moveTo(xs(i), fy(a.mean[i]));
+                }
+                ctx->stroke();
+            }
+            ctx->restore();
+            ctx->strokeColor(col.r, col.g, col.b, 1);
+            for (size_t i = 0; i < cond.gfp.size(); ++i) {
+                if (i) ctx->lineTo(xs(i), gy(cond.gfp[i]));
+                else ctx->moveTo(xs(i), gy(cond.gfp[i]));
+            }
+            ctx->stroke();
+            // Hover: time, GFP and the row whose average is nearest the pointer.
+            if (mouseX >= px0 && mouseX < px1 && mouseY >= py0 && mouseY < gy1) {
+                const size_t m = cond.gfp.size();
+                const size_t i = std::min(m - 1, size_t(std::lround((mouseX - px0) / (px1 - px0) * double(m - 1))));
+                size_t best = 0;
+                for (size_t r = 1; r < cond.rows.size(); ++r) {
+                    if (std::abs(fy(cond.rows[r].mean[i]) - mouseY) < std::abs(fy(cond.rows[best].mean[i]) - mouseY)) best = r;
+                }
+                ctx->strokeColor(.78, .82, .85, .7);
+                line(ctx, mouseX, py0, mouseX, gy1);
+                ctx->stroke();
+                ctx->fillColor(0.055, 0.085, 0.105, 1);
+                ctx->fillRect(420, 4, width - 420, 30);
+                ctx->fillColor(col.r, col.g, col.b, 1);
+                label(ctx, 430, 25,
+                      jst::fmt::format("{}  {:+.3f} s  ·  GFP {:.2f} µV  ·  nearest {} {:.2f} µV", cond.name,
+                                       (double(spec.first(rate)) + double(i)) / rate, cond.gfp[i], rows[best].label,
+                                       cond.rows[best].mean[i]));
+            }
+        }
+    }
+    void drawEpochs() {
+        auto ctx = context.get();
+        ensureEpochs();
+        const auto spec = epochSpec();
+        ctx->fillColor(.85, .90, .92, 1);
+        const std::string baselineText = spec.baselineEndS > spec.baselineStartS
+                                             ? jst::fmt::format("baseline {:g} to {:g} s", spec.baselineStartS, spec.baselineEndS)
+                                             : "no baseline";
+        const std::string rejectText = spec.rejectUV > 0 ? jst::fmt::format("reject > {:g} µV p-p", spec.rejectUV) : "no rejection";
+        label(ctx, 430, 25, jst::fmt::format("Epoch average  ·  {}  ·  {}  ·  {}", filterLabel(), baselineText, rejectText));
+        auto message = [&](const std::string &text) {
+            ctx->fillColor(.62, .68, .72, 1);
+            label(ctx, left, plotTop + 30, text);
+        };
+        if (epochJob) return message(jst::fmt::format("Averaging epochs: {}%", int(100 * epochJob->progress())));
+        if (!epochError.empty()) return message("Epochs not read: " + epochError);
+        if (epochResults.empty()) {
+            return message(epochEvents.empty() ? "No events to average in this recording."
+                                               : "No markers match Epoch events \"" + epochEvents + "\".");
+        }
+        if (std::none_of(epochResults.begin(), epochResults.end(), [](const auto &c) { return c.kept > 0; })) {
+            size_t rejected = 0;
+            for (const auto &c : epochResults) rejected += c.rejected;
+            message(rejected ? jst::fmt::format("All {} epochs exceed {:g} µV peak to peak: raise Reject above, or set it to 0 "
+                                                "to keep every epoch.", rejected, spec.rejectUV)
+                             : "No epoch fits in the recording.");
+            if (!rejected) return;
+        }
+        // Legend: each condition's colour, epochs kept and why the others were not.
+        double lx = left;
+        for (size_t c = 0; c < epochResults.size(); ++c) {
+            const auto &cond = epochResults[c];
+            const auto col = rowColor(c);
+            std::string text = jst::fmt::format("{}  n {} of {}", cond.name, cond.kept, cond.events);
+            if (cond.rejected) text += jst::fmt::format(", {} rejected", cond.rejected);
+            if (cond.outside) text += jst::fmt::format(", {} at edges or gaps", cond.outside);
+            ctx->fillColor(col.r, col.g, col.b, 1);
+            ctx->fillRect(lx, plotTop - 5, 14, 3);
+            ctx->text(lx + 20, plotTop, text, true);
+            lx += 20 + ctx->textWidth(text, true) + 24;
+        }
+        std::vector<size_t> all(rows.size());
+        std::iota(all.begin(), all.end(), size_t(0));
+        if (epochPage == "butterfly") {
+            drawButterfly(epochLimit(all));
+        } else {
+            const auto tiles = epochTiles();
+            const bool alone = epochExpanded >= 0 && size_t(epochExpanded) < rows.size();
+            const double limit = alone ? epochLimit({size_t(epochExpanded)}) : epochLimit(all);
+            for (size_t k = 0; k < tiles.size(); ++k) drawEpochTile(tiles[k], alone ? size_t(epochExpanded) : k, limit, alone);
+            // Hover: the row, time and each condition's mean.
+            for (size_t k = 0; k < tiles.size(); ++k) {
+                const auto &t = tiles[k];
+                const double x0 = t[0] + (alone ? 40 : 0);
+                if (mouseX < x0 || mouseX >= t[2] || mouseY < t[1] || mouseY >= t[3]) continue;
+                const size_t r = alone ? size_t(epochExpanded) : k;
+                const size_t m = spec.size(rate);
+                const size_t i = std::min(m - 1, size_t(std::lround((mouseX - x0) / (t[2] - x0) * double(m - 1))));
+                std::string text = jst::fmt::format("{}  {:+.3f} s", rows[r].label, (double(spec.first(rate)) + double(i)) / rate);
+                for (const auto &cond : epochResults) {
+                    if (r < cond.rows.size() && cond.rows[r].n) text += jst::fmt::format("  ·  {} {:.2f} µV", cond.name, cond.rows[r].mean[i]);
+                }
+                ctx->fillColor(0.055, 0.085, 0.105, 1);
+                ctx->fillRect(420, 4, width - 420, 30);
+                ctx->fillColor(.85, .90, .92, 1);
+                label(ctx, 430, 25, text);
+                ctx->strokeColor(.78, .82, .85, .7);
+                line(ctx, mouseX, t[1], mouseX, alone ? t[3] - 22 : t[3]);
+                ctx->stroke();
+            }
+        }
+        ctx->fillColor(.62, .68, .72, 1);
+        label(ctx, left, bottom + 28,
+              jst::fmt::format("Time from the event (s)  ·  bands: ±1 standard error  ·  {}{}{}",
+                               epochPage == "butterfly" || epochExpanded >= 0
+                                   ? std::string("µV")
+                                   : jst::fmt::format("each tile ±{:g} µV", epochLimit(all)),
+                               negativeUp ? ", negative up" : "", epochNote.empty() ? "" : "  ·  " + epochNote));
+        const bool noted = !reviewNote.empty() && std::chrono::steady_clock::now() - reviewNoteAt < std::chrono::seconds(4);
+        if (noted) ctx->fillColor(1, .86, .45, 1);
+        label(ctx, left, bottom + 52,
+              noted ? reviewNote
+                    : epochPage == "butterfly" ? "Each condition's rows over its global field power  ·  E saves the averages as CSV"
+                    : epochExpanded >= 0       ? "Click or Esc returns to all rows  ·  E saves the averages as CSV"
+                                               : "Click a row to expand it  ·  E saves the averages as CSV");
+    }
+    void clickEpochs(double x, double y) {
+        if (epochPage == "butterfly") return;
+        if (epochExpanded >= 0) {
+            epochExpanded = -1;
+        } else {
+            const auto tiles = epochTiles();
+            for (size_t k = 0; k < tiles.size(); ++k) {
+                if (x >= tiles[k][0] && x < tiles[k][2] && y >= tiles[k][1] && y < tiles[k][3]) epochExpanded = int(k);
+            }
+        }
+        redraw = true;
+    }
+    // E on the epoch average: <recording>-epochs.csv, one line per condition, row and sample, and the
+    // global field power as row GFP.
+    void exportEpochs() {
+        if (epochJob || epochResults.empty()) {
+            noteReview(epochJob ? "The epochs are still being averaged" : "Nothing to save");
+            return;
+        }
+        const auto header = EEG::reviewHeader(sourcePath);
+        const auto path = header.parent_path() / (header.stem().string() + "-epochs.csv");
+        auto temporary = path;
+        temporary += ".tmp";
+        const auto spec = epochSpec();
+        size_t written = 0;
+        {
+            std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                noteReview("Averages not saved: cannot write in " + path.parent_path().string());
+                return;
+            }
+            out << "Condition,Row,N,Rejected,Time,Mean,SD,SEM\n";
+            auto number = [](double v) { return std::isfinite(v) ? jst::fmt::format("{:.6f}", v) : std::string(); };
+            for (const auto &cond : epochResults) {
+                if (!cond.kept) continue;
+                auto time = [&](size_t i) { return number((double(spec.first(rate)) + double(i)) / rate); };
+                for (size_t r = 0; r < cond.rows.size() && r < rows.size(); ++r) {
+                    const auto &a = cond.rows[r];
+                    for (size_t i = 0; i < a.mean.size(); ++i, ++written) {
+                        out << EEG::csvField(cond.name) << ',' << EEG::csvField(rows[r].label) << ',' << a.n << ','
+                            << cond.rejected << ',' << time(i) << ',' << number(a.mean[i]) << ',' << number(a.sd[i]) << ','
+                            << number(a.sem[i]) << '\n';
+                    }
+                }
+                for (size_t i = 0; i < cond.gfp.size(); ++i, ++written) {
+                    out << EEG::csvField(cond.name) << ",GFP," << cond.kept << ',' << cond.rejected << ',' << time(i) << ','
+                        << number(cond.gfp[i]) << ",,\n";
+                }
+            }
+            if (!out) {
+                noteReview("Averages not saved: cannot write " + temporary.filename().string());
+                return;
+            }
+        }
+        std::error_code error;
+        std::filesystem::rename(temporary, path, error);
+        if (error) noteReview("Averages not saved: " + error.message());
+        else noteReview(jst::fmt::format("Saved {} average samples to {}", written, path.filename().string()));
+    }
     void drawSummary() {
         auto ctx = context.get();
         ensureEvents();
@@ -2867,6 +3310,10 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                                frames / rate));
         if (display == "summary") {
             drawSummary();
+            return;
+        }
+        if (display == "epochs") {
+            drawEpochs();
             return;
         }
         if (display == "waterfall") {

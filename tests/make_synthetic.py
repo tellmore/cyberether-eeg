@@ -1,6 +1,7 @@
 """Create a 30 second, 4 channel BrainVision fixture with known tones and an event, plus a copy
 whose markers score the three 10 s thirds as sleep stages W, N3 and R, and a 60 s, 250 Hz Cz
-recording with sleep spindles (13 Hz, 1.2 s) planted at 12.3, 25.1, 38.4 and 51.0 s."""
+recording with sleep spindles (13 Hz, 1.2 s) planted at 12.3, 25.1, 38.4 and 51.0 s, and a 100 s, 250 Hz
+Fz/Pz recording with evoked responses to two stimulus types."""
 from pathlib import Path
 import math
 import random
@@ -80,4 +81,44 @@ with (dest/'synthetic-spindles.eeg').open('wb') as f:
                 edge=min(t-onset,onset+1.2-t)/1.2
                 v+=30*(.5-.5*math.cos(4*math.pi*edge) if edge<.25 else 1)*math.sin(2*math.pi*13*t)
         f.write(struct.pack('<f',v))
+# ERP fixture: 32 stimuli every 3 s from 2 s, alternating S  1 and S  2, in noise (SD 5 uV, fixed seed).
+# S  1 evokes a positive peak at 300 ms (Gaussian, SD 50 ms; Pz 10 uV, Fz 4 uV), S  2 a negative peak of
+# 8 uV at 170 ms on both. Two S  1 epochs (the 3rd and 7th S  1) hold a 400 uV artefact, to be rejected.
+(dest/'synthetic-erp.vhdr').write_text('''Brain Vision Data Exchange Header File Version 1.0
+[Common Infos]
+Codepage=UTF-8
+DataFile=synthetic-erp.eeg
+MarkerFile=synthetic-erp.vmrk
+DataFormat=BINARY
+DataOrientation=MULTIPLEXED
+NumberOfChannels=2
+SamplingInterval=4000
+[Binary Infos]
+BinaryFormat=IEEE_FLOAT_32
+[Channel Infos]
+Ch1=Fz,,1,µV
+Ch2=Pz,,1,µV
+''',encoding='utf-8')
+onsets=[2+3*k for k in range(32)]
+markers=''.join(f'Mk{k+1}=Stimulus,S  {1+k%2},{int(t*250)+1},1,0\n' for k,t in enumerate(onsets))
+(dest/'synthetic-erp.vmrk').write_text('Brain Vision Data Exchange Marker File, Version 1.0\n[Common Infos]\n'
+    'DataFile=synthetic-erp.eeg\n[Marker Infos]\n'+markers,encoding='utf-8')
+rng=random.Random(11)
+artefacts={onsets[4]+0.4,onsets[12]+0.4} # the 3rd and 7th S  1 epochs
+with (dest/'synthetic-erp.eeg').open('wb') as f:
+    for i in range(100*250):
+        t=i/250
+        fz,pz=rng.gauss(0,5),rng.gauss(0,5)
+        k=int((t-2)//3)
+        if 0<=k<32:
+            dt=t-onsets[k]
+            if k%2==0:
+                bump=math.exp(-0.5*((dt-0.3)/0.05)**2)
+                fz+=4*bump; pz+=10*bump
+            else:
+                bump=math.exp(-0.5*((dt-0.17)/0.04)**2)
+                fz-=8*bump; pz-=8*bump
+        if any(abs(t-a)<0.02 for a in artefacts):
+            fz+=400; pz+=400
+        f.write(struct.pack('<2f',fz,pz))
 print(dest/'synthetic.vhdr')

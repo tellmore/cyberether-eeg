@@ -64,14 +64,15 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
         JST_CHECK(defineInterfaceConfig(
             "display", "Display",
             "Traces over time, a time-frequency waterfall, averaged power spectra (PSD) of the "
-            "displayed rows over the window, or a whole-night summary of the spindles and slow "
-            "oscillations.",
+            "displayed rows over the window, a whole-night summary of the spindles and slow "
+            "oscillations, or the average of the rows around events (event-related potentials).",
             {{"type", "dropdown"},
              {"options", Parser::Sequence{
                              Parser::Map{{"label", "Traces"}, {"value", "traces"}},
                              Parser::Map{{"label", "Spectral waterfall"}, {"value", "waterfall"}},
                              Parser::Map{{"label", "Power spectrum (PSD)"}, {"value", "psd"}},
                              Parser::Map{{"label", "Sleep event summary"}, {"value", "summary"}},
+                             Parser::Map{{"label", "Epoch average (ERP)"}, {"value", "epochs"}},
                          }}}));
         if (candidate()->display == "traces") {
             JST_CHECK(defineInterfaceConfig(
@@ -132,6 +133,37 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
                                  Parser::Map{{"label", "All stages searched"}, {"value", "all"}},
                              }}}));
         }
+        if (candidate()->display == "epochs") {
+            JST_CHECK(defineInterfaceConfig(
+                "epochPage", "Page",
+                "One tile per row with the conditions overlaid (click a tile to expand it), or a "
+                "butterfly plot of every row per condition with the global field power under it.",
+                {{"type", "dropdown"},
+                 {"options", Parser::Sequence{
+                                 Parser::Map{{"label", "Rows"}, {"value", "rows"}},
+                                 Parser::Map{{"label", "Butterfly + GFP"}, {"value", "butterfly"}},
+                             }}}));
+            JST_CHECK(defineInterfaceConfig(
+                "epochEvents", "Epoch events",
+                "Comma-separated marker types or descriptions to average, e.g. S  1,S  2 or T1,T2; each "
+                "label is a condition. Empty takes every marker except sleep stages and segments.",
+                {{"type", "text"}}));
+            JST_CHECK(defineInterfaceConfig("epochStart", "Epoch start", "Start of each epoch relative to its event.",
+                                            {{"type", "float"}, {"precision", 3}, {"unit", "s"}}));
+            JST_CHECK(defineInterfaceConfig("epochEnd", "Epoch end", "End of each epoch relative to its event.",
+                                            {{"type", "float"}, {"precision", 3}, {"unit", "s"}}));
+            JST_CHECK(defineInterfaceConfig("baselineStart", "Baseline start",
+                                            "Start of the interval whose mean is subtracted from each epoch.",
+                                            {{"type", "float"}, {"precision", 3}, {"unit", "s"}}));
+            JST_CHECK(defineInterfaceConfig("baselineEnd", "Baseline end",
+                                            "End of the baseline interval; equal to its start for no baseline.",
+                                            {{"type", "float"}, {"precision", 3}, {"unit", "s"}}));
+            JST_CHECK(defineInterfaceConfig(
+                "rejectUV", "Reject above",
+                "Drop an epoch when any EEG row's peak-to-peak amplitude in it exceeds this, as MNE's "
+                "reject. 0 keeps every epoch.",
+                {{"type", "float"}, {"precision", 0}, {"unit", "µV"}}));
+        }
         if (candidate()->display == "waterfall") {
             JST_CHECK(defineInterfaceConfig("allChannels", "All-channel grid",
                                             "Show every channel. Click a tile to expand it.",
@@ -191,7 +223,7 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
                                         {{"type", "bool"}}));
         JST_CHECK(defineInterfaceConfig(
             "filter", "Display filter",
-            "Zero-phase filtering of the traces only. Sleep uses 0.3–35 Hz for EEG/EOG and 10–100 Hz "
+            "Zero-phase filtering of the traces and epoch averages. Sleep uses 0.3–35 Hz for EEG/EOG and 10–100 Hz "
             "for EMG; Motor imagery keeps the 8–30 Hz mu and beta rhythms. Readouts and the output "
             "tensor stay raw.",
             {{"type", "dropdown"},
