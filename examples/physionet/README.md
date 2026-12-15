@@ -4,7 +4,7 @@ Subject 001, run 04 from the EEG Motor Movement/Imagery Dataset contains 125 sec
 
 ## Run the demo
 
-On Apple Silicon with CyberEther 2.1.0 or 2.0.0, the EEG plugin bundle in this project, and uv installed, run these commands from the project root.
+On Apple Silicon with CyberEther 2.1.0, the EEG plugin bundle in this project, and uv installed, run these commands from the project root.
 
 ```sh
 uv run --script tools/physionet_demo.py

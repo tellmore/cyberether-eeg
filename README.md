@@ -3,7 +3,7 @@
 
 # CyberEther EEG Viewer
 
-Browse BrainVision EEG recordings in **CyberEther 2.1.0 or 2.0.0** on **macOS (Apple Silicon)** and **Windows x64**. View filtered or raw traces with sleep and ERP montages, coloured recording events, per-channel multitaper waterfalls, power spectra, a whole-recording spectrogram overview and a hypnogram of scored sleep stages from one shared source tree.
+Browse BrainVision EEG recordings in **CyberEther 2.1.0** on **macOS (Apple Silicon)** and **Windows x64**. View filtered or raw traces with sleep and ERP montages, coloured recording events, per-channel multitaper waterfalls, power spectra, a whole-recording spectrogram overview and a hypnogram of scored sleep stages from one shared source tree.
 
 This is an independent, third-party plugin for [CyberEther](https://github.com/luigifcruz/CyberEther). It is not affiliated with or endorsed by the CyberEther project.
 
@@ -13,16 +13,16 @@ This is an independent, third-party plugin for [CyberEther](https://github.com/l
 
 A CyberEther plugin loads only in the exact CyberEther version it was built for, so there is one bundle per version and platform. Use the one matching your installed CyberEther (**Help → About**, or `cyberether --version`); the launchers pick it for you.
 
-| Platform | Launcher | CyberEther 2.1.0 | CyberEther 2.0.0 |
-| --- | --- | --- | --- |
-| macOS, Apple Silicon | `Open EEG Viewer.command` | `dist/CyberEtherEEG-2.1.0-macos-arm64.cep` | `dist/CyberEtherEEG-2.0.0-macos-arm64.cep` |
-| Windows x64 | `Open EEG Viewer.cmd` | `dist/CyberEtherEEG-2.1.0-windows-x86_64.cep` | `dist/CyberEtherEEG-2.0.0-windows-x86_64.cep` |
+| Platform | Launcher | CyberEther 2.1.0 |
+| --- | --- | --- |
+| macOS, Apple Silicon | `Open EEG Viewer.command` | `dist/CyberEtherEEG-2.1.0-macos-arm64.cep` |
+| Windows x64 | `Open EEG Viewer.cmd` | `dist/CyberEtherEEG-2.1.0-windows-x86_64.cep` |
 
-**Build status:** all four bundles are version **0.7.0**, which adds YASA-style spindle candidates and slow oscillations marked on the EEG rows (step through them with Shift+N/Shift+P), a spindle density strip under the hypnogram, SO-spindle coupling per slow wave, and review of candidates (accept, reject, save and export); it also supports CyberEther 2.1.0 alongside 2.0.0. On macOS the DSP unit tests and the GPU integration checks pass for both CyberEther versions; 2.1.0 is tested against the installed app. The Windows bundles are built with MSVC (Visual Studio 2026 Build Tools) and tested on Windows 11 x64 with an NVIDIA GPU: the same tests pass for both versions, and the HMC sleep demo recording opens in CyberEther 2.1.0 with its traces, hypnogram and event overlays. Intel Macs and Windows ARM64 are not covered by these bundles.
+**Build status:** both bundles are version **0.8.0**, for CyberEther **2.1.0**. It adds events you missed (drag across a spindle or slow oscillation and press S or W), and a sleep event summary with two pages: tables of counts, densities and measurements per row, and the event-locked average waveforms of spindles and slow oscillations with the SO phase histogram; both export as CSV. On macOS the DSP unit tests and the GPU integration checks pass against the installed CyberEther 2.1.0. The Windows bundle is built with MSVC (Visual Studio 2026 Build Tools) and tested on Windows 11 x64 with an NVIDIA GPU: the same tests pass, and the summary and averages were checked in CyberEther 2.1.0 on both platforms. **CyberEther 2.0.0:** use the bundles of the [v0.7.0 release](https://github.com/tellmore/cyberether-eeg/releases/tag/v0.7.0), or update CyberEther; the source still builds for 2.0.0 (see below). Intel Macs and Windows ARM64 are not covered by these bundles.
 
 ## Quick start
 
-1. Install CyberEther **2.1.0** (or keep 2.0.0) for your platform.
+1. Install CyberEther **2.1.0** for your platform.
 2. Download/extract this project, including `dist/` and `examples/`.
 3. Install Python 3 to use the launcher. On Windows, include Tkinter (the standard Python installer normally supplies it).
 4. Double-click the launcher for your platform and choose a **`.vhdr`** file. On Windows you can also drag the header onto the `.cmd` launcher.
