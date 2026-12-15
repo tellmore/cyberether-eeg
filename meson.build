@@ -1,4 +1,4 @@
-project('cyberether-eeg', 'cpp', version: '0.7.0', default_options: ['cpp_std=c++20', 'buildtype=release'])
+project('cyberether-eeg', 'cpp', version: '0.8.0', default_options: ['cpp_std=c++20', 'buildtype=release'])
 jetstream = dependency('jetstream', version: '=' + get_option('cyberether'), method: 'pkg-config')
 apple = dependency('appleframeworks', modules: ['Accelerate', 'CoreGraphics', 'CoreText', 'CoreFoundation', 'Foundation', 'Metal', 'QuartzCore'])
 plugin = shared_module('cyberether_eeg', ['src/brainvision.cc', 'src/blocks.cc', 'src/source.cc', 'src/traces.cc'],

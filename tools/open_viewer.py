@@ -66,7 +66,8 @@ if version is None:
                  (" or ".join(available) if available else "a supported version") + " from its release page.")
 if version not in available:
     parser.error(f"This project has no plugin bundle for the installed CyberEther {version}; "
-                 f"bundles in dist/ are for {', '.join(available) or 'no version'}.")
+                 f"bundles in dist/ are for {', '.join(available) or 'no version'}. Earlier releases on GitHub "
+                 "have bundles for older versions (v0.7.0 for CyberEther 2.0.0).")
 plugin = available[version]
 if any(ord(c) < 32 for c in str(header)):
     parser.error("The recording path contains an unsupported control character.")
