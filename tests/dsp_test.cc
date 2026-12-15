@@ -9,6 +9,7 @@
 #include "../src/spindles.hh"
 #include "../src/review.hh"
 #include "../src/summary.hh"
+#include "../src/averages.hh"
 #include "../src/coupling.hh"
 #include <chrono>
 #include <random>
@@ -600,6 +601,74 @@ int main(int argc, char **argv) {
         const auto unstaged = summarize(events, {"C3", "C4"}, 2, {Stage::N2}, false, 4);
         check(unstaged.back().count == 5, "an unscored recording counts every event");
         check(stageChoice("n3").label == "N3" && stageChoice("nonsense").key == "n2n3", "stage choices by key, N2+N3 by default");
+    }
+    std::cout << "Event-locked averages\n";
+    try {
+        // scipy.signal.find_peaks prominences: the highest peak (9) has prominence 1, the lower one (6) 4.
+        check(mostProminentPeak({8, 9, 8.5, 2, 6, 0}, 1) == 4, "the most prominent peak, not the highest, is chosen");
+        check(mostProminentPeak({0, 1, 1, 1, 0}, 1) == 2, "a plateau peaks at its middle");
+        check(mostProminentPeak({0, 3, 0, 2.9, 0, 1, 0}, 3) == 1 && mostProminentPeak({0, 2, 0, 3, 0, 1, 0}, 3) == 3,
+              "peaks closer than the distance give way to the higher one");
+        check(spindlePeakDistance(100) == 6 && spindlePeakDistance(128) == 8, "YASA's 60 ms peak distance, rounded up");
+        check(spindleWindow().size(256) == 513 && slowWaveWindow().before(256) == 102 && slowWaveWindow().after(256) == 204,
+              "sync windows of int(rate * seconds) samples each side, as YASA");
+        const std::vector<float> w1{1, 2}, w2{3, 6};
+        const auto avg = averageWindows({&w1, &w2});
+        check(avg.n == 2 && near(avg.mean[1], 4, 1e-12) && near(avg.sd[1], std::sqrt(8.0), 1e-12) &&
+                  near(avg.sem[1], 2, 1e-12) && averageWindows({}).n == 0,
+              "the average's mean, sample SD and standard error");
+        // Landmarks of events added by hand, at 256 Hz: the trough of a 0.8 Hz wave, and the peak of a
+        // 13 Hz burst under a Gaussian envelope centred at 5 s.
+        const double rate = 256;
+        std::vector<double> slow(size_t(10 * rate)), burst(slow.size());
+        for (size_t i = 0; i < slow.size(); ++i) {
+            const double t = double(i) / rate;
+            slow[i] = 60 * std::sin(2 * std::numbers::pi * 0.8 * t);
+            burst[i] = 20 * std::exp(-std::pow((t - 5) / 0.2, 2)) * std::cos(2 * std::numbers::pi * 13 * (t - 5));
+        }
+        // The trough of sin(2π 0.8 t) is at t = 0.9375 + k * 1.25 s; the span covers the one at 4.6875 s.
+        const size_t trough = findLandmark(slow, size_t(4.2 * rate), size_t(1.0 * rate), rate, WindowRequest::Find::SlowWaveTrough);
+        check(std::abs(double(trough) / rate - 4.6875) < 0.02, "an added slow wave is aligned on its trough");
+        const size_t peak = findLandmark(burst, size_t(4.5 * rate), size_t(1.0 * rate), rate, WindowRequest::Find::SpindlePeak);
+        check(std::abs(double(peak) / rate - 5) < 0.01, "an added spindle is aligned on its most prominent peak");
+        // The window job on a 100 Hz, two-channel recording where channel 1 is the frame number and
+        // channel 2 is 1, read as the derivation ch1 - ch2: a window around frame 500 holds 399..599.
+        auto dir = std::filesystem::temp_directory_path() / "eeg-average-test";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        std::ofstream(dir / "ramp.vhdr", std::ios::binary)
+            << "Brain Vision Data Exchange Header File Version 1.0\n[Common Infos]\nCodepage=UTF-8\nDataFile=ramp.eeg\n"
+            << "MarkerFile=ramp.vmrk\nDataFormat=BINARY\nDataOrientation=MULTIPLEXED\nNumberOfChannels=2\nSamplingInterval=10000\n"
+            << "[Binary Infos]\nBinaryFormat=IEEE_FLOAT_32\n[Channel Infos]\nCh1=A,,1,µV\nCh2=B,,1,µV\n";
+        std::ofstream(dir / "ramp.vmrk", std::ios::binary)
+            << "Brain Vision Data Exchange Marker File, Version 1.0\n[Common Infos]\nCodepage=UTF-8\n"
+            << "DataFile=ramp.eeg\n[Marker Infos]\n";
+        {
+            std::ofstream data(dir / "ramp.eeg", std::ios::binary);
+            for (int f = 0; f < 3000; ++f) {
+                const float pair[2] = {float(f), 1.0f};
+                data.write(reinterpret_cast<const char *>(pair), sizeof pair);
+            }
+        }
+        RowSpec row;
+        row.label = "A-B";
+        row.terms = {{0, 1.0}, {1, -1.0}};
+        std::vector<WindowRequest> requests{{.row = 0, .landmark = 500, .window = {1, 1}},
+                                            {.row = 0, .landmark = 50, .window = {1, 1}},
+                                            {.row = 0, .landmark = 2950, .window = {1, 1}},
+                                            {.row = 0, .landmark = 560, .window = {0.4, 0.8}}};
+        WindowJob job((dir / "ramp.vhdr").string(), {row}, {}, requests);
+        while (!job.finished()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const auto results = job.results();
+        if (results.size() != 4) throw std::runtime_error("window job: " + job.error());
+        check(results[0].ok && results[0].samples.size() == 201 && results[0].samples.front() == 399 &&
+                  results[0].samples.back() == 599,
+              "a window holds the row's derivation from before to after the landmark");
+        check(!results[1].ok && !results[2].ok, "windows that would leave the recording are dropped, as in YASA");
+        check(results[3].ok && results[3].samples.size() == 121 && results[3].samples.front() == 519,
+              "overlapping windows of different lengths are read together");
+    } catch (const std::exception &e) {
+        check(false, std::string("averages: ") + e.what());
     }
     std::cout << "Spindle job (whole-recording pass)\n";
     try {

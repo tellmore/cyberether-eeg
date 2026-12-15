@@ -39,6 +39,7 @@ struct SpindleSettings {
 };
 struct Spindle {
     size_t first = 0, last = 0; // samples of the signal it was detected in (last included)
+    size_t peak = 0;            // sample of its most prominent peak (YASA's Peak), first <= peak <= last
     double peakToPeakUV = 0, rmsUV = 0, frequencyHz = 0, relativePower = 0;
 };
 
@@ -84,6 +85,56 @@ inline std::vector<double> interpolate(const std::vector<double> &t, const std::
 
 // Candidates in one signal in µV. `mask` (empty for all samples) marks the samples where spindles
 // may be detected; the RMS threshold is computed over those samples only, as YASA does with a hypnogram.
+// Index of the most prominent peak of x, as YASA picks a spindle's Peak: scipy.signal.find_peaks(x,
+// distance) local maxima (a plateau counts at its middle), thinned to `distance` samples from the
+// highest down, then the first with the largest prominence. Returns x.size() / 2 when there is none.
+inline size_t mostProminentPeak(const std::vector<double> &x, size_t distance) {
+    const size_t n = x.size();
+    std::vector<size_t> peaks;
+    for (size_t i = 1; i + 1 < n; ++i) {
+        if (!(x[i - 1] < x[i])) continue;
+        size_t ahead = i + 1;
+        while (ahead + 1 < n && x[ahead] == x[i]) ++ahead;
+        if (x[ahead] < x[i]) {
+            peaks.push_back((i + ahead - 1) / 2);
+            i = ahead - 1;
+        }
+    }
+    if (peaks.empty()) return n / 2;
+    if (distance > 1) {
+        std::vector<size_t> order(peaks.size());
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return x[peaks[a]] < x[peaks[b]]; });
+        std::vector<uint8_t> keep(peaks.size(), 1);
+        for (size_t o = order.size(); o-- > 0;) {
+            const size_t j = order[o];
+            if (!keep[j]) continue;
+            for (size_t k = j; k-- > 0 && peaks[j] - peaks[k] < distance;) keep[k] = 0;
+            for (size_t k = j + 1; k < peaks.size() && peaks[k] - peaks[j] < distance; ++k) keep[k] = 0;
+        }
+        std::vector<size_t> kept;
+        for (size_t j = 0; j < peaks.size(); ++j) {
+            if (keep[j]) kept.push_back(peaks[j]);
+        }
+        peaks = std::move(kept);
+    }
+    size_t best = peaks.front();
+    double bestProminence = -INFINITY;
+    for (size_t p : peaks) {
+        double leftMin = x[p], rightMin = x[p];
+        for (size_t i = p + 1; i-- > 0 && x[i] <= x[p];) leftMin = std::min(leftMin, x[i]);
+        for (size_t i = p; i < n && x[i] <= x[p]; ++i) rightMin = std::min(rightMin, x[i]);
+        const double prominence = x[p] - std::max(leftMin, rightMin);
+        if (prominence > bestProminence) {
+            bestProminence = prominence;
+            best = p;
+        }
+    }
+    return best;
+}
+// YASA's minimum distance between a spindle's peaks: 60 ms, rounded up to whole samples.
+inline size_t spindlePeakDistance(double rate) { return size_t(std::ceil(60 * rate / 1000)); }
+
 inline std::vector<Spindle> detectSpindles(const std::vector<float> &signal, double rate,
                                            const std::vector<uint8_t> &mask = {},
                                            const SpindleSettings &s = {}) {
@@ -230,10 +281,13 @@ inline std::vector<Spindle> detectSpindles(const std::vector<float> &signal, dou
         }
         const double slope = sxx > 0 ? sxy / sxx : 0;
         double lo = INFINITY, hi = -INFINITY, sq = 0;
+        std::vector<double> detrended(m);
         for (size_t j = 0; j < m; ++j) {
             const double v = broad[a + j] - my - slope * (double(j) - mx);
+            detrended[j] = v;
             lo = std::min(lo, v), hi = std::max(hi, v), sq += v * v;
         }
+        sp.peak = a + mostProminentPeak(detrended, spindlePeakDistance(rate));
         sp.peakToPeakUV = hi - lo;
         sp.rmsUV = std::sqrt(sq / double(m));
         // Frequency from the zero crossings of the sigma signal between the first and last crossing.
@@ -272,6 +326,7 @@ struct SpindleCandidate {
     size_t display = 0;
     uint64_t first = 0, length = 0;
     Spindle spindle;
+    uint64_t peak = 0; // recording frame of spindle.peak
 };
 // A slow wave in recording frames (start to closing zero crossing), on display row `display`.
 struct SlowWaveCandidate {
@@ -487,7 +542,8 @@ class SleepEventJob {
             for (size_t r = 0; r < rows.size() && !cancel; ++r) {
                 const auto rowSpindles = detectSpindles(night[r], analysis, spindleMask, settings);
                 for (const auto &sp : rowSpindles) {
-                    all.push_back({rows[r].display, uint64_t(sp.first) * q, uint64_t(sp.last - sp.first + 1) * q, sp});
+                    all.push_back({rows[r].display, uint64_t(sp.first) * q, uint64_t(sp.last - sp.first + 1) * q, sp,
+                                   uint64_t(sp.peak) * q});
                 }
                 std::vector<double> filtered;
                 auto rowWaves = detectSlowWaves(night[r], analysis, waveMask, waveSettings, &filtered);

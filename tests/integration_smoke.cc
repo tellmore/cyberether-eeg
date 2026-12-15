@@ -440,6 +440,44 @@ int main(int argc, char** argv) try {
         ok(graph->blockReconfigure("traces", {{"slowWaves",true},{"summaryEvents",std::string("detected")}}), "summarise all detected, with slow waves");
         for(int i=0;i<40;++i){ ok(instance->present(),"present summary slow waves"); std::this_thread::sleep_for(std::chrono::milliseconds(25)); }
         require(summaryCount("Slow wave,detected,Recording,Cz")==3, "the summary counts the three slow waves");
+        // Waveforms page: the event windows are read in the background; E then writes the averages.
+        // The averaged spindle (four, aligned on their peaks) oscillates at about 13 Hz: some 8 rising
+        // zero crossings of its mean within ±0.3 s; the averaged slow wave is lowest at 0.
+        ok(graph->blockReconfigure("traces", {{"summaryPage",std::string("waveforms")}}), "waveforms page");
+        const auto averagesCsv=folder/"synthetic-spindles-averages.csv";
+        for(int i=0;i<80;++i){ ok(instance->present(),"present waveforms"); std::this_thread::sleep_for(std::chrono::milliseconds(25)); }
+        std::filesystem::remove(averagesCsv);
+        key(KeyCode::E);
+        {
+            std::ifstream in(averagesCsv);
+            std::string line;
+            std::getline(in, line);
+            std::vector<double> spindleTime, spindleMean, waveTime, waveMean;
+            size_t spindleN=0;
+            while(std::getline(in, line)){
+                std::vector<std::string> f;
+                std::stringstream fields(line);
+                for(std::string x; std::getline(fields, x, ',');) f.push_back(x);
+                if(f.size()<7) continue;
+                if(f[0]=="Spindle"){ spindleN=std::stoul(f[4]); spindleTime.push_back(std::stod(f[5])); spindleMean.push_back(std::stod(f[6])); }
+                if(f[0]=="Slow wave"){ waveTime.push_back(std::stod(f[5])); waveMean.push_back(std::stod(f[6])); }
+            }
+            int rising=0;
+            for(size_t i=1;i<spindleMean.size();++i){
+                if(std::abs(spindleTime[i])<=0.3 && spindleMean[i-1]<0 && spindleMean[i]>=0) ++rising;
+            }
+            require(spindleN==4 && spindleTime.size()==501 && rising>=6 && rising<=10,
+                    "the averaged spindle oscillates at about 13 Hz around its peak");
+            require(!waveMean.empty() && std::abs(waveTime[size_t(std::min_element(waveMean.begin(),waveMean.end())-waveMean.begin())])<=0.05,
+                    "the averaged slow wave is lowest at its negative peak");
+        }
+        {
+            auto wv=capture("-waveforms");
+            bool title=false;
+            for(int y=64;y<84 && !title;++y) for(int x=84;x<150 && !title;++x) title=orangeAt(wv,x,y);
+            require(title, "the waveforms page shows the spindle panel");
+        }
+        ok(graph->blockReconfigure("traces", {{"summaryPage",std::string("tables")}}), "tables page");
         ok(graph->blockReconfigure("traces", {{"display",std::string("traces")},{"slowWaves",false},{"summaryEvents",std::string("reviewed")}}),
            "back to traces");
         compute();
@@ -478,7 +516,7 @@ int main(int argc, char** argv) try {
     require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==10000, "resized overview click centres the window");
     ok(instance->stop(), "stop");
     ok(instance->destroy(), "destroy");
-    std::cout << "PASS: plugin, calibration, traces, event timing, hypnogram, spindle candidates, slow oscillations, event review, added events, sleep event summary, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
+    std::cout << "PASS: plugin, calibration, traces, event timing, hypnogram, spindle candidates, slow oscillations, event review, added events, sleep event summary and averages, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
 #ifdef _WIN32
     // CyberEther 2.0.0 destroys its Vulkan backend in jetstream.dll's DLL shutdown, after the NVIDIA
     // driver has detached, and crashes with 0xC0000005. Everything above has already been torn down

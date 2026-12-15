@@ -54,7 +54,7 @@ inline bool isManual(const ReviewRecord &record) {
 inline const std::vector<std::string> &reviewColumns() {
     static const std::vector<std::string> columns{
         "Kind",     "Row",         "Status",      "Source",  "Start",   "End",        "Duration",   "Stage",
-        "Frequency", "Amplitude",  "RelPower",    "NegPeak", "MidCrossing", "PosPeak",   "ValNegPeak",
+        "Frequency", "Amplitude",  "RelPower",    "Peak",    "NegPeak", "MidCrossing", "PosPeak",   "ValNegPeak",
         "ValPosPeak", "PTP",       "Slope",       "SigmaPeak", "PhaseAtSigmaPeak", "ndPAC", "Spindle",
         "StartFrame", "LengthFrames"};
     return columns;

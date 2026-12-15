@@ -1,6 +1,7 @@
 // Runs the trace view's background spindle and slow-wave search (src/spindles.hh, src/slowwaves.hh,
-// src/coupling.hh) on one recording and writes the spindle candidates as CSV (Start, End, Duration in
-// seconds, plus Frequency, Amplitude and RelPower), or with --slow-waves the slow waves in YASA's
+// src/coupling.hh) on one recording and writes the spindle candidates as CSV (Start, Peak, End and
+// Duration in seconds, Peak being YASA's most prominent peak, plus Frequency, Amplitude and RelPower),
+// or with --slow-waves the slow waves in YASA's
 // sw_detect(coupling=True) columns (Start, NegPeak, MidCrossing, PosPeak, End, Duration, ValNegPeak,
 // ValPosPeak, PTP, Slope, Frequency, SigmaPeak, PhaseAtSigmaPeak, ndPAC) plus Spindle, 1 when a
 // detected spindle on the channel overlaps the ±1 s coupling window around the negative peak; for
@@ -93,13 +94,13 @@ int main(int argc, char **argv) try {
                   << job.analysisRate() << " Hz" << (staged ? ", N2-N3 only" : "") << " (" << ms << " ms)\n";
         return 0;
     }
-    csv << "Start,End,Duration,Frequency,Amplitude,RelPower\n";
+    csv << "Start,Peak,End,Duration,Frequency,Amplitude,RelPower\n";
     const auto found = job.spindles();
     for (const auto &c : found) {
         const double start = double(c.first) / recording.rate, duration = double(c.length) / recording.rate;
         char line[160];
-        std::snprintf(line, sizeof line, "%.4f,%.4f,%.4f,%.2f,%.2f,%.3f\n", start, start + duration, duration,
-                      c.spindle.frequencyHz, c.spindle.peakToPeakUV, c.spindle.relativePower);
+        std::snprintf(line, sizeof line, "%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.3f\n", start, double(c.peak) / recording.rate,
+                      start + duration, duration, c.spindle.frequencyHz, c.spindle.peakToPeakUV, c.spindle.relativePower);
         csv << line;
     }
     std::cout << found.size() << " candidates on " << rows[0].label << " in " << recording.frames / recording.rate

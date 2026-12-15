@@ -101,6 +101,15 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
         }
         if (candidate()->display == "summary") {
             JST_CHECK(defineInterfaceConfig(
+                "summaryPage", "Page",
+                "Tables of counts, densities and measurements per row, or the event-locked average "
+                "waveforms with the slow-wave phase at the sigma peak.",
+                {{"type", "dropdown"},
+                 {"options", Parser::Sequence{
+                                 Parser::Map{{"label", "Tables"}, {"value", "tables"}},
+                                 Parser::Map{{"label", "Waveforms"}, {"value", "waveforms"}},
+                             }}}));
+            JST_CHECK(defineInterfaceConfig(
                 "summaryEvents", "Summarise",
                 "Which events the summary counts: those not rejected in review (accepted, unreviewed and "
                 "added by hand), only accepted and added ones, or every detected event.",

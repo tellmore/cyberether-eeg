@@ -22,6 +22,7 @@
 #include "review.hh"
 #include "spindles.hh"
 #include "summary.hh"
+#include "averages.hh"
 #include <bit>
 #include <array>
 #include <map>
@@ -142,6 +143,12 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         U64 last() const { return std::max(anchor, end); }
     };
     std::optional<Selection> selection;
+    // Summary averages: each event's window at the recording's rate, by its review key, read by a
+    // background job for the events still missing; cleared when the searched rows change.
+    std::map<EEG::ReviewKey, EEG::WindowResult> windows;
+    std::unique_ptr<EEG::WindowJob> windowJob;
+    std::vector<EEG::ReviewKey> windowJobKeys; // windowJob's requests, in order
+    std::string windowsFor;                    // the eventKey of the events they belong to
     std::vector<U64> positions, lengths, eventChannels;
     std::vector<size_t> selected, averaged; // channels read by rows; channels in the common average
     // The view is laid out in points (width x height) and drawn at pixelScale device pixels per
@@ -436,7 +443,10 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             }
         };
         if (display == "summary") {
-            if (key == KeyCode::E) exportSummary();
+            if (key == KeyCode::E) {
+                if (summaryPage == "waveforms") exportAverages();
+                else exportSummary();
+            }
             return;
         }
         switch (key) {
@@ -709,6 +719,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         slowWaves = candidate()->slowWaves;
         summaryEvents = candidate()->summaryEvents;
         summaryStage = candidate()->summaryStage;
+        summaryPage = candidate()->summaryPage;
         estimator = candidate()->estimator;
         scale = candidate()->scale;
         bandGuides = candidate()->bandGuides;
@@ -848,6 +859,9 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
         if (showOverview() && overviewJob && overviewJob->done() != overviewImageDone) {
             redraw = true; // new overview columns arrived
+        }
+        if (windowJob) {
+            redraw = true; // summary averages: event windows being read
         }
         if (showEvents() && eventJob && !eventsCollected &&
             (eventJob->finished() || int(100 * eventJob->progress()) != eventPercent)) {
@@ -1211,7 +1225,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                     {"Stage", stageTextAt(c.first)},
                     {"Frequency", f(c.spindle.frequencyHz, 2)},
                     {"Amplitude", f(c.spindle.peakToPeakUV, 2)},
-                    {"RelPower", f(c.spindle.relativePower, 3)}};
+                    {"RelPower", f(c.spindle.relativePower, 3)},
+                    {"Peak", f(c.peak / rate, 4)}};
         return r;
     }
     EEG::ReviewRecord recordOf(const EEG::SlowWaveCandidate &c) const {
@@ -1683,6 +1698,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     // many were accepted, unreviewed, added and rejected across the recording.
     struct SummarySet {
         std::vector<EEG::SummaryEvent> events;
+        std::vector<EEG::ReviewKey> keys; // per event
         std::vector<std::string> rows;
         size_t accepted = 0, unreviewed = 0, added = 0, rejected = 0;
     };
@@ -1720,6 +1736,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 e.ndPAC = c.wave.ndPAC;
                 e.withSpindle = c.withSpindle;
                 set.events.push_back(std::move(e));
+                set.keys.push_back({waveKind, rowLabel(c.display), c.first, c.length});
             }
         } else {
             for (const auto &c : spindleFound) {
@@ -1730,6 +1747,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 e.measures = {c.length / rate, c.spindle.frequencyHz, c.spindle.peakToPeakUV, c.spindle.rmsUV,
                               c.spindle.relativePower};
                 set.events.push_back(std::move(e));
+                set.keys.push_back({spindleKind, rowLabel(c.display), c.first, c.length});
             }
         }
         // Added events carry only their duration; a slow wave's stage is taken at its middle.
@@ -1743,6 +1761,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             e.measures.assign(summaryMeasures(waves).size(), NAN);
             e.measures[0] = r.key.length / rate;
             set.events.push_back(std::move(e));
+            set.keys.push_back(r.key);
         }
         return set;
     }
@@ -1819,14 +1838,14 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
         // Each column as wide as its widest text plus a gap.
         for (auto &col : columns) {
-            double w = ctx->textWidth(col.title, true);
-            for (const auto &l : *lines) w = std::max(w, ctx->textWidth(col.cell(l), true));
-            col.width = std::ceil(w) + 18;
+            double w = ctx->textWidth(col.title);
+            for (const auto &l : *lines) w = std::max(w, ctx->textWidth(col.cell(l)));
+            col.width = std::ceil(w) + 20;
         }
         double x = left;
         ctx->fillColor(.62, .68, .72, 1);
         for (const auto &col : columns) {
-            ctx->text(x, y + 14, col.title, true);
+            label(ctx, x, y + 14, col.title);
             x += col.width;
         }
         ctx->fillColor(.20, .28, .31, 1);
@@ -1843,10 +1862,10 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
             ctx->fillColor(.85, .90, .92, all ? 1 : .85);
             double cx = left;
             for (const auto &col : columns) {
-                ctx->text(cx, y + 14, col.cell(l), true);
+                label(ctx, cx, y + 15, col.cell(l));
                 cx += col.width;
             }
-            y += 18;
+            y += 20;
         }
         return y;
     }
@@ -1889,7 +1908,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         for (size_t b = 0; b < bins; ++b) {
             if (!counts[b]) continue;
             const double r = radius * double(counts[b]) / double(peak);
-            const double a0 = -std::numbers::pi + 2 * std::numbers::pi * b / bins, step = std::numbers::pi / 360;
+            // Strokes under a pixel apart at the rim, so the sector fills without gaps.
+            const double a0 = -std::numbers::pi + 2 * std::numbers::pi * b / bins, step = 0.7 / std::max(radius, 1.0);
             for (double a = a0 + step / 2; a < a0 + 2 * std::numbers::pi / bins; a += step) {
                 auto [x, y] = at(a, r);
                 line(ctx, cx, cy, x, y);
@@ -1908,6 +1928,260 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         const std::string readout = jst::fmt::format("mean {:+.0f}°  ·  R {:.2f}", mean.mean * 180 / std::numbers::pi, mean.r);
         label(ctx, cx - ctx->textWidth(readout) / 2, cy + radius + 36, readout);
     }
+    // Starts reading the windows of events not read yet (all detected and added events of the kinds
+    // shown, whatever the review), and collects a finished job's results.
+    void ensureWindows() {
+        if (!eventsCollected) return;
+        if (windowsFor != eventKey) {
+            windowJob.reset();
+            windows.clear();
+            windowsFor = eventKey;
+        }
+        if (windowJob && windowJob->finished()) {
+            if (auto error = windowJob->error(); error.empty()) {
+                const auto results = windowJob->results();
+                for (size_t i = 0; i < results.size() && i < windowJobKeys.size(); ++i) windows[windowJobKeys[i]] = results[i];
+            } else {
+                noteReview("Event windows not read: " + error);
+            }
+            windowJob.reset();
+            redraw = true;
+        }
+        if (windowJob) return;
+        std::vector<EEG::WindowRequest> requests;
+        std::vector<EEG::ReviewKey> keys;
+        auto want = [&](EEG::ReviewKey key, EEG::WindowRequest request) {
+            if (windows.contains(key)) return;
+            keys.push_back(std::move(key));
+            requests.push_back(request);
+        };
+        if (showSpindles()) {
+            for (const auto &c : spindleFound) {
+                want({spindleKind, rowLabel(c.display), c.first, c.length},
+                     {.row = c.display, .landmark = c.peak, .window = EEG::spindleWindow()});
+            }
+        }
+        if (showSlowWaves()) {
+            for (const auto &c : waveFound) {
+                want({waveKind, rowLabel(c.display), c.first, c.length},
+                     {.row = c.display, .landmark = c.negPeak, .window = EEG::slowWaveWindow()});
+            }
+        }
+        for (bool waves : {false, true}) {
+            if (!(waves ? showSlowWaves() : showSpindles())) continue;
+            for (const auto &r : manualOf(waves)) {
+                want(r.key, {.row = rowIndex(r.key.row),
+                             .find = waves ? EEG::WindowRequest::Find::SlowWaveTrough : EEG::WindowRequest::Find::SpindlePeak,
+                             .spanFirst = r.key.first,
+                             .spanLength = r.key.length,
+                             .window = waves ? EEG::slowWaveWindow() : EEG::spindleWindow()});
+            }
+        }
+        if (requests.empty()) return;
+        windowJobKeys = std::move(keys);
+        windowJob = std::make_unique<EEG::WindowJob>(sourcePath, rows, averaged, std::move(requests));
+    }
+    // Per searched row, the average of the windows of the events the summary counts (its event set and
+    // stages), skipping events whose window could not be read.
+    std::vector<std::pair<std::string, EEG::Average>> rowAverages(bool waves) const {
+        const auto set = summarySet(waves);
+        const auto &choice = EEG::stageChoice(summaryStage);
+        const bool staged = !stageSpans.empty();
+        std::vector<std::vector<const std::vector<float> *>> byRow(set.rows.size());
+        for (size_t i = 0; i < set.events.size(); ++i) {
+            const auto &e = set.events[i];
+            if (staged && !choice.stages.empty() && !choice.stages.contains(e.stage)) continue;
+            auto it = windows.find(set.keys[i]);
+            if (it == windows.end() || !it->second.ok || e.row >= byRow.size()) continue;
+            byRow[e.row].push_back(&it->second.samples);
+        }
+        std::vector<std::pair<std::string, EEG::Average>> out;
+        for (size_t r = 0; r < set.rows.size(); ++r) out.push_back({set.rows[r], EEG::averageWindows(byRow[r])});
+        return out;
+    }
+    static EEG::Color rowColor(size_t i) {
+        static constexpr EEG::Color palette[] = {{.43, .86, .81}, {.50, .66, 1.0}, {.95, .85, .35}, {.60, .88, .45},
+                                                 {.98, .52, .52}, {.78, .64, 1.0}, {.92, .92, .92}, {1.0, .68, .32}};
+        return palette[i % 8];
+    }
+    // One event-locked average panel in [x0, x1): a title, the mean of each row with its 95% CI band,
+    // time and µV axes, and a legend with each row's n. Hovering reads the nearest curve.
+    void drawAveragePanel(bool waves, double x0, double x1) {
+        auto ctx = context.get();
+        const auto &kc = waves ? waveColor : spindleColor;
+        const auto sw = waves ? EEG::slowWaveWindow() : EEG::spindleWindow();
+        const double y0 = plotTop + 26, y1 = bottom - 190;
+        ctx->fillColor(kc.r, kc.g, kc.b, 1);
+        label(ctx, x0, plotTop + 10, waves ? "Slow oscillations  ·  negative peak at 0  ·  µV" : "Spindles  ·  peak at 0  ·  µV");
+        const auto averages = rowAverages(waves);
+        const size_t before = sw.before(rate), m = sw.size(rate);
+        double lo = INFINITY, hi = -INFINITY;
+        for (const auto &[name, a] : averages) {
+            for (size_t i = 0; i < a.mean.size() && a.n; ++i) {
+                const double ci = std::isfinite(a.sem[i]) ? 1.96 * a.sem[i] : 0;
+                lo = std::min(lo, a.mean[i] - ci);
+                hi = std::max(hi, a.mean[i] + ci);
+            }
+        }
+        if (!std::isfinite(lo)) {
+            ctx->fillColor(.62, .68, .72, 1);
+            label(ctx, x0, y0 + 30, windowJob ? jst::fmt::format("Reading event windows: {}%", int(100 * windowJob->progress()))
+                                              : "No events to average");
+            return;
+        }
+        // A round µV grid step giving 4-8 lines.
+        double step = 1;
+        for (double s : {1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 500.0}) {
+            step = s;
+            if ((hi - lo) / s <= 6) break;
+        }
+        lo = std::floor(lo / step) * step;
+        hi = std::max(lo + step, std::ceil(hi / step) * step);
+        const double px0 = x0 + 44;
+        auto fx = [&](double t) { return px0 + (x1 - px0) * (t + sw.beforeS) / (sw.beforeS + sw.afterS); };
+        auto fy = [&](double v) { return y1 - (y1 - y0) * (v - lo) / (hi - lo); };
+        ctx->strokeColor(.20, .28, .31, 1);
+        for (double v = lo; v <= hi + step / 2; v += step) line(ctx, px0, fy(v), x1, fy(v));
+        const double tick = waves ? 0.2 : 0.5;
+        for (double t = -std::floor(sw.beforeS / tick + 1e-9) * tick; t <= sw.afterS + 1e-9; t += tick) line(ctx, fx(t), y0, fx(t), y1);
+        ctx->stroke();
+        ctx->strokeColor(.55, .60, .64, 1);
+        line(ctx, fx(0), y0, fx(0), y1);
+        if (lo < 0 && hi > 0) line(ctx, px0, fy(0), x1, fy(0));
+        ctx->stroke();
+        ctx->fillColor(.62, .68, .72, 1);
+        for (double v = lo; v <= hi + step / 2; v += step) {
+            const auto text = jst::fmt::format("{:g}", v);
+            ctx->text(px0 - 6 - ctx->textWidth(text, true), fy(v) + 4, text, true);
+        }
+        for (double t = -std::floor(sw.beforeS / tick + 1e-9) * tick; t <= sw.afterS + 1e-9; t += tick) {
+            const auto text = jst::fmt::format("{:g}", std::abs(t) < 1e-9 ? 0.0 : t);
+            ctx->text(fx(t) - ctx->textWidth(text, true) / 2, y1 + 16, text, true);
+        }
+        ctx->text(px0, y1 + 32, "Time (s)", true);
+        auto xs = [&](size_t i) { return fx((double(i) - double(before)) / rate); };
+        // Bands first, then the means over them.
+        for (size_t r = 0; r < averages.size(); ++r) {
+            const auto &a = averages[r].second;
+            if (a.n < 2) continue;
+            const auto c = rowColor(r);
+            ctx->fillColor(c.r, c.g, c.b, .16);
+            for (size_t i = 0; i < m && i < a.mean.size(); ++i) {
+                const double w = (x1 - px0) / double(m - 1), ci = 1.96 * a.sem[i];
+                ctx->fillRect(xs(i) - w / 2, fy(a.mean[i] + ci), w, fy(a.mean[i] - ci) - fy(a.mean[i] + ci));
+            }
+        }
+        for (size_t r = 0; r < averages.size(); ++r) {
+            const auto &a = averages[r].second;
+            if (!a.n) continue;
+            const auto c = rowColor(r);
+            ctx->strokeColor(c.r, c.g, c.b, 1);
+            for (size_t i = 0; i < a.mean.size(); ++i) {
+                if (i) ctx->lineTo(xs(i), fy(a.mean[i]));
+                else ctx->moveTo(xs(i), fy(a.mean[i]));
+            }
+            ctx->stroke();
+        }
+        // Legend: a swatch, the row and its n.
+        double ly = y1 + 54;
+        for (size_t r = 0; r < averages.size(); ++r) {
+            const auto c = rowColor(r);
+            ctx->fillColor(c.r, c.g, c.b, 1);
+            ctx->fillRect(x0, ly - 9, 14, 3);
+            ctx->fillColor(.85, .90, .92, 1);
+            ctx->text(x0 + 20, ly, jst::fmt::format("{}  ·  n {}", averages[r].first, averages[r].second.n), true);
+            ly += 16;
+        }
+        // Hover: the time and the nearest curve's mean and CI.
+        if (mouseX >= px0 && mouseX < x1 && mouseY >= y0 && mouseY < y1) {
+            const size_t i = std::min(m - 1, size_t(std::lround((mouseX - px0) / (x1 - px0) * double(m - 1))));
+            size_t best = SIZE_MAX;
+            for (size_t r = 0; r < averages.size(); ++r) {
+                const auto &a = averages[r].second;
+                if (!a.n || i >= a.mean.size()) continue;
+                if (best == SIZE_MAX || std::abs(fy(a.mean[i]) - mouseY) < std::abs(fy(averages[best].second.mean[i]) - mouseY)) best = r;
+            }
+            ctx->strokeColor(.78, .82, .85, .7);
+            line(ctx, mouseX, y0, mouseX, y1);
+            ctx->stroke();
+            if (best != SIZE_MAX) {
+                const auto &a = averages[best].second;
+                const auto c = rowColor(best);
+                ctx->fillColor(0.055, 0.085, 0.105, 1); // over the page title
+                ctx->fillRect(420, 4, width - 420, 30);
+                ctx->fillColor(c.r, c.g, c.b, 1);
+                label(ctx, 430, 25,
+                      jst::fmt::format("{}  {}  {:+.3f} s  ·  {:.1f} µV{}  ·  n {}", waves ? "Slow osc." : "Spindles",
+                                       averages[best].first, (double(i) - double(before)) / rate, a.mean[i],
+                                       std::isfinite(a.sem[i]) ? jst::fmt::format(" ± {:.1f}", 1.96 * a.sem[i]) : "", a.n));
+            }
+        }
+    }
+    // The Waveforms page: the spindle and slow-wave averages and the phase histogram, side by side in
+    // the kinds shown.
+    void drawWaveforms() {
+        ensureWindows();
+        const double gap = 36;
+        std::vector<int> panels;
+        if (showSpindles()) panels.push_back(0);
+        if (showSlowWaves()) panels.push_back(1), panels.push_back(2);
+        const double width = (right - left - gap * double(panels.size() - 1)) / double(panels.size());
+        for (size_t k = 0; k < panels.size(); ++k) {
+            const double x0 = left + double(k) * (width + gap), x1 = x0 + width;
+            if (panels[k] == 2) {
+                const auto &choice = EEG::stageChoice(summaryStage);
+                if (summaryLines(true, choice, SummarySet{})) {
+                    const double radius = std::min(width / 2 - 50, double(bottom - plotTop - 260) / 2);
+                    drawPhaseHistogram((x0 + x1) / 2, plotTop + 60 + radius, radius);
+                }
+            } else {
+                drawAveragePanel(panels[k] == 1, x0, x1);
+            }
+        }
+    }
+    // E on the Waveforms page: <recording>-averages.csv, one line per kind, row and sample.
+    void exportAverages() {
+        if (!showEvents() || !eventsCollected || windowJob) {
+            noteReview(windowJob ? "The event windows are still being read" : "Nothing to average yet");
+            return;
+        }
+        const auto header = EEG::reviewHeader(sourcePath);
+        const auto path = header.parent_path() / (header.stem().string() + "-averages.csv");
+        auto temporary = path;
+        temporary += ".tmp";
+        const auto &choice = EEG::stageChoice(summaryStage);
+        const std::string stage = stageSpans.empty() ? "Recording" : choice.label;
+        size_t written = 0;
+        {
+            std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                noteReview("Averages not saved: cannot write in " + path.parent_path().string());
+                return;
+            }
+            out << "Kind,Events,Stage,Row,N,Time,Mean,SD,SEM\n";
+            auto number = [](double v) { return std::isfinite(v) ? jst::fmt::format("{:.6f}", v) : std::string(); };
+            for (bool waves : {false, true}) {
+                if (!(waves ? showSlowWaves() : showSpindles())) continue;
+                const size_t before = (waves ? EEG::slowWaveWindow() : EEG::spindleWindow()).before(rate);
+                for (const auto &[row, a] : rowAverages(waves)) {
+                    for (size_t i = 0; i < a.mean.size(); ++i) {
+                        out << (waves ? waveKind : spindleKind) << ',' << summaryEvents << ',' << EEG::csvField(stage) << ','
+                            << EEG::csvField(row) << ',' << a.n << ',' << number((double(i) - double(before)) / rate) << ','
+                            << number(a.mean[i]) << ',' << number(a.sd[i]) << ',' << number(a.sem[i]) << '\n';
+                        ++written;
+                    }
+                }
+            }
+            if (!out) {
+                noteReview("Averages not saved: cannot write " + temporary.filename().string());
+                return;
+            }
+        }
+        std::error_code error;
+        std::filesystem::rename(temporary, path, error);
+        if (error) noteReview("Averages not saved: " + error.message());
+        else noteReview(jst::fmt::format("Saved {} average samples to {}", written, path.filename().string()));
+    }
     void drawSummary() {
         auto ctx = context.get();
         ensureEvents();
@@ -1918,18 +2192,20 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                               : summaryEvents == "detected" ? "all detected events"
                                                             : "events not rejected";
         ctx->fillColor(.85, .90, .92, 1);
-        label(ctx, 430, 25, jst::fmt::format("Sleep event summary  ·  {}  ·  {}",
+        label(ctx, 430, 25, jst::fmt::format("Sleep event summary  ·  {}  ·  {}  ·  {}",
+                                            summaryPage == "waveforms" ? "Waveforms" : "Tables",
                                             staged ? choice.label : "whole recording (no sleep stages)", setName));
         auto message = [&](const std::string &text) { label(ctx, left, plotTop + 30, text); };
         if (!showEvents()) return message("Turn on Spindle candidates or Slow oscillations to summarise them.");
         if (!eventJob) return message("No EEG rows to search.");
         if (!eventsCollected) return message(jst::fmt::format("Searching the recording: {}%", int(100 * eventJob->progress())));
         if (auto error = eventJob->error(); !error.empty()) return message("Search failed: " + error);
-        double y = plotTop - 4;
-        if (showSpindles()) y = drawSummaryTable(false, y) + 22;
-        if (showSlowWaves()) {
-            drawSummaryTable(true, y);
-            if (summaryLines(true, choice, SummarySet{})) drawPhaseHistogram(right - 115, plotTop + 125, 85);
+        if (summaryPage == "waveforms") {
+            drawWaveforms();
+        } else {
+            double y = plotTop - 4;
+            if (showSpindles()) y = drawSummaryTable(false, y) + 22;
+            if (showSlowWaves()) drawSummaryTable(true, y);
         }
         // Notes along the bottom; a fresh export note replaces the first.
         std::string density;
@@ -1942,11 +2218,18 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                                        EEG::stageMinutes(stageSpans, choice.stages, {}, frames, rate));
         }
         ctx->fillColor(.62, .68, .72, 1);
-        label(ctx, left, bottom + 28, density + ";  All rows: the mean density over rows, and every row's events pooled");
+        const bool waveforms = summaryPage == "waveforms";
+        label(ctx, left, bottom + 28,
+              waveforms ? jst::fmt::format("Unfiltered signal of each row at {:g} Hz, as in YASA;  bands: 95% confidence "
+                                           "interval of the mean",
+                                           rate)
+                        : density + ";  All rows: the mean density over rows, and every row's events pooled");
         const bool noted = !reviewNote.empty() && std::chrono::steady_clock::now() - reviewNoteAt < std::chrono::seconds(4);
         if (noted) ctx->fillColor(1, .86, .45, 1);
         label(ctx, left, bottom + 52,
-              noted ? reviewNote : "Added events count in Count, Per min and Duration only  ·  E saves the summary as CSV");
+              noted ? reviewNote
+              : waveforms ? "Added events are aligned on the peak or trough found in their span  ·  E saves the averages as CSV"
+                          : "Added events count in Count, Per min and Duration only  ·  E saves the summary as CSV");
     }
     // E in the summary: <recording>-summary.csv with every kind shown, stage choice and row.
     void exportSummary() {
