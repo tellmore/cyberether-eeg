@@ -36,6 +36,31 @@ def app_version(executable):
     return match[1] if match else None
 
 
+# Manifest metadata shown in CyberEther's plugin lists, detail page and gallery card.
+SUMMARY = "Browse BrainVision EEG: events, hypnograms, spindle and slow-wave detection, ERPs, ERSP and ITC."
+DESCRIPTION = """\
+Opens BrainVision recordings (.vhdr, .vmrk and .eeg) and shows them in two blocks:
+
+- **BrainVision Source** reads the recording, with seeking, paging and playback.
+- **EEG Trace View** draws stacked traces with markers, montages, display filters and scale bars. It also offers:
+  - a spectral waterfall and power spectra;
+  - a whole-recording overview and a hypnogram from stage markers;
+  - sleep spindle and slow-oscillation detection (after YASA), with review and export;
+  - epoch averages (ERPs) and time-frequency displays (ERSP and inter-trial coherence).
+
+Source, demos and documentation: https://github.com/tellmore/cyberether-eeg"""
+DIAGRAM = "src[BrainVision Source] --> view[EEG Trace View]"
+
+
+def manifest_args(version):
+    """Bundler arguments for the manifest. CyberEther before 2.1.0 rejects the diagram key."""
+    args = ["--id", "eeg", "--title", "BrainVision EEG Viewer", "--version", plugin_version(),
+            "--summary", SUMMARY, "--description", DESCRIPTION, "--author", "Timothy Ellmore", "--license", "MIT"]
+    if tuple(int(p) for p in version.split(".")) >= (2, 1, 0):
+        args += ["--diagram", DIAGRAM]
+    return args
+
+
 def bundle(version, build):
     return ROOT / "dist" / f"CyberEtherEEG-{version}-{build}.cep"
 

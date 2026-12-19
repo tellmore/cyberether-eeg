@@ -18,7 +18,7 @@ import subprocess
 import sys
 import shutil
 
-from cyberether import ROOT, app_version, bundle, plugin_version, source_version
+from cyberether import ROOT, app_version, bundle, manifest_args, source_version
 
 def run(*args, **kw):
     return subprocess.run([str(a) for a in args], check=True, **kw)
@@ -85,8 +85,7 @@ def main():
     output = bundle(version, 'windows-x86_64')
     output.parent.mkdir(exist_ok=True)
     run(sys.executable, source / 'examples/plugins/blueprint/tools/bundler.py',
-        '--output', output, '--id', 'eeg', '--title', 'BrainVision EEG Viewer', '--version', plugin_version(),
-        '--cyberether', version, '--build', 'windows-x86_64',
+        '--output', output, *manifest_args(version), '--cyberether', version, '--build', 'windows-x86_64',
         '--library', build / 'cmake/Release/cyberether_eeg.dll', '--example', root / 'examples/eeg-viewer.yml')
     print(output)
 
