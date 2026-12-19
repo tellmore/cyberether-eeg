@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from cyberether import ROOT, app_version, bundle, plugin_version, source_version
+from cyberether import ROOT, app_version, bundle, manifest_args, source_version
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("source", type=Path)
@@ -51,8 +51,7 @@ subprocess.run(["meson", "compile", "-C", build], check=True, env=env)
 output = bundle(version, "macos-arm64")
 output.parent.mkdir(exist_ok=True)
 subprocess.run(["python3", source / "examples/plugins/blueprint/tools/bundler.py",
-                "--output", output, "--id", "eeg", "--title", "BrainVision EEG Viewer",
-                "--version", plugin_version(), "--cyberether", version, "--build", "macos-arm64",
+                "--output", output, *manifest_args(version), "--cyberether", version, "--build", "macos-arm64",
                 "--library", build / "cyberether_eeg.dylib",
                 "--example", ROOT / "examples/eeg-viewer.yml"], check=True)
 print(output)
