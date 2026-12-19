@@ -24,6 +24,7 @@
 #include "summary.hh"
 #include "averages.hh"
 #include "epochs.hh"
+#include "tfr.hh"
 #include <bit>
 #include <array>
 #include <map>
@@ -165,6 +166,12 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
     std::vector<EEG::ConditionAverage> epochResults;
     std::string epochError, epochNote; // epochNote: conditions left out
     int epochExpanded = -1;            // rows page: the tile shown alone
+    // Time-frequency (ERSP / ITC): likewise, with frequencies and output times.
+    std::unique_ptr<EEG::TfrJob> tfrJob;
+    std::string tfrKey, tfrError, tfrNote;
+    std::vector<EEG::ConditionTfr> tfrResults;
+    std::vector<double> tfrFreqs, tfrTimes;
+    int tfrExpanded = -1; // row × conditions + condition of the tile shown alone
     std::vector<U64> positions, lengths, eventChannels;
     std::vector<size_t> selected, averaged; // channels read by rows; channels in the common average
     // The view is laid out in points (width x height) and drawn at pixelScale device pixels per
@@ -458,6 +465,14 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                 jumpToEvent(forward);
             }
         };
+        if (display == "ersp") {
+            if (key == KeyCode::E) exportTfr();
+            if (key == KeyCode::Escape && tfrExpanded >= 0) {
+                tfrExpanded = -1;
+                redraw = true;
+            }
+            return;
+        }
         if (display == "epochs") {
             if (key == KeyCode::E) exportEpochs();
             if (key == KeyCode::Escape && epochExpanded >= 0) {
@@ -616,8 +631,25 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
         const auto &c = *candidate();
         if (c.display != "traces" && c.display != "waterfall" && c.display != "psd" && c.display != "summary" &&
-            c.display != "epochs") {
-            JST_ERROR("[EEG] Display must be traces, waterfall, psd, summary or epochs.");
+            c.display != "epochs" && c.display != "ersp") {
+            JST_ERROR("[EEG] Display must be traces, waterfall, psd, summary, epochs or ersp.");
+            return Result::ERROR;
+        }
+        for (double v : {c.erspStart, c.erspEnd, c.erspBaselineStart, c.erspBaselineEnd, c.freqMinHz, c.freqMaxHz,
+                         c.cyclesPerHz}) {
+            if (!std::isfinite(v)) {
+                JST_ERROR("[EEG] Time-frequency settings must be finite numbers.");
+                return Result::ERROR;
+            }
+        }
+        if (c.erspEnd <= c.erspStart || c.erspEnd - c.erspStart > 60 || c.erspBaselineEnd < c.erspBaselineStart) {
+            JST_ERROR("[EEG] The time-frequency epoch must end after it starts and last at most 60 s, and its baseline "
+                      "must end at or after its start.");
+            return Result::ERROR;
+        }
+        if (c.freqMinHz <= 0 || c.freqMaxHz < c.freqMinHz || c.freqMaxHz - c.freqMinHz > 200 || c.cyclesPerHz <= 0 ||
+            c.cyclesPerHz > 5) {
+            JST_ERROR("[EEG] Wavelet frequencies must be positive, span at most 200 Hz, and use 0 to 5 cycles per Hz.");
             return Result::ERROR;
         }
         for (double v : {c.epochStart, c.epochEnd, c.baselineStart, c.baselineEnd, c.rejectUV}) {
@@ -767,6 +799,15 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         rejectUV = candidate()->rejectUV;
         if (epochPage != candidate()->epochPage) epochExpanded = -1;
         epochPage = candidate()->epochPage;
+        erspStart = candidate()->erspStart;
+        erspEnd = candidate()->erspEnd;
+        erspBaselineStart = candidate()->erspBaselineStart;
+        erspBaselineEnd = candidate()->erspBaselineEnd;
+        freqMinHz = candidate()->freqMinHz;
+        freqMaxHz = candidate()->freqMaxHz;
+        cyclesPerHz = candidate()->cyclesPerHz;
+        erspScale = candidate()->erspScale;
+        erspPage = candidate()->erspPage;
         estimator = candidate()->estimator;
         scale = candidate()->scale;
         bandGuides = candidate()->bandGuides;
@@ -840,6 +881,7 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         eventJob.reset();
         windowJob.reset();
         epochJob.reset();
+        tfrJob.reset();
         if (render()) {
             if (renderSurface) JST_CHECK(render()->unbind(renderSurface));
             if (imageComponent) JST_CHECK(render()->unbind(imageComponent));
@@ -891,6 +933,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
                     clickWaterfall(x, y);
                 } else if (display == "epochs") {
                     clickEpochs(x, y);
+                } else if (display == "ersp") {
+                    clickTfr(x, y);
                 } else if (overStrips(x, y)) {
                     // Centre the window on the clicked time (paging then snaps to its epoch).
                     const double t = (x - left) / (right - left) * double(frames) / rate;
@@ -911,8 +955,8 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         if (showOverview() && overviewJob && overviewJob->done() != overviewImageDone) {
             redraw = true; // new overview columns arrived
         }
-        if (windowJob || epochJob) {
-            redraw = true; // summary averages or epochs being read
+        if (windowJob || epochJob || tfrJob) {
+            redraw = true; // summary averages, epochs or wavelets being computed
         }
         if (showEvents() && eventJob && !eventsCollected &&
             (eventJob->finished() || int(100 * eventJob->progress()) != eventPercent)) {
@@ -2625,6 +2669,324 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         if (error) noteReview("Averages not saved: " + error.message());
         else noteReview(jst::fmt::format("Saved {} average samples to {}", written, path.filename().string()));
     }
+    // --- Time-frequency (ERSP / ITC) -------------------------------------------------------------
+    EEG::TfrSpec tfrSpec() const {
+        EEG::TfrSpec s;
+        s.startS = erspStart;
+        s.endS = erspEnd;
+        s.baselineStartS = erspBaselineStart;
+        s.baselineEndS = erspBaselineEnd;
+        s.rejectUV = rejectUV;
+        s.freqMinHz = freqMinHz;
+        s.freqMaxHz = freqMaxHz;
+        s.cyclesPerHz = cyclesPerHz;
+        return s;
+    }
+    // Starts a job whenever rows, filters, events or time-frequency settings change.
+    void ensureTfr() {
+        if (sourcePath.empty()) return;
+        const auto s = tfrSpec();
+        const std::string key =
+            jst::fmt::format("{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}", channels, filter, highpassHz, lowpassHz, notch,
+                             epochEvents, s.startS, s.endS, s.baselineStartS, s.baselineEndS, s.rejectUV, s.freqMinHz,
+                             s.freqMaxHz, s.cyclesPerHz);
+        if (key != tfrKey) {
+            tfrKey = key;
+            tfrJob.reset();
+            tfrResults.clear();
+            tfrError.clear();
+            auto conditions = epochConditions(tfrNote);
+            if (conditions.empty() || rows.empty()) return;
+            std::vector<EEG::FilterSpec> filters;
+            std::vector<bool> rejects;
+            for (const auto &row : rows) {
+                filters.push_back(EEG::presetFilter(filter, row.kind, customFilter()));
+                rejects.push_back(row.kind == EEG::Kind::EEG);
+            }
+            tfrJob = std::make_unique<EEG::TfrJob>(sourcePath, rows, averaged, std::move(filters), std::move(rejects),
+                                                   std::move(conditions), s);
+        }
+        if (tfrJob && tfrJob->finished()) {
+            tfrError = tfrJob->error();
+            tfrResults = tfrJob->results();
+            tfrFreqs = tfrJob->frequencies();
+            tfrTimes = tfrJob->times();
+            tfrJob.reset();
+            redraw = true;
+        }
+    }
+    // Tiles: one per row and condition, the conditions of a row side by side where they fit.
+    struct TfrTile {
+        double x0, y0, x1, y1;
+        size_t row, condition;
+    };
+    std::vector<TfrTile> tfrTiles() const {
+        std::vector<TfrTile> tiles;
+        const size_t conditions = tfrResults.size(), n = rows.size() * conditions;
+        const double x0 = left, x1 = right - 70, y0 = plotTop + 14, y1 = bottom;
+        if (!n) return tiles;
+        if (tfrExpanded >= 0 && size_t(tfrExpanded) < n) {
+            tiles.push_back({x0, y0, x1, y1, size_t(tfrExpanded) / conditions, size_t(tfrExpanded) % conditions});
+            return tiles;
+        }
+        size_t columns = std::clamp<size_t>(size_t(std::lround(std::sqrt(double(n) * (x1 - x0) / (1.6 * (y1 - y0))))), 1, n);
+        if (columns >= conditions) columns = std::min(n, std::max<size_t>(1, size_t(std::lround(double(columns) / double(conditions)))) * conditions);
+        const size_t lines = (n + columns - 1) / columns;
+        const double w = (x1 - x0) / double(columns), h = (y1 - y0) / double(lines);
+        for (size_t i = 0; i < n; ++i) {
+            const double x = x0 + double(i % columns) * w, y = y0 + double(i / columns) * h;
+            tiles.push_back({x + 2, y + 2, x + w - 2, y + h - 2, i / conditions, i % conditions});
+        }
+        return tiles;
+    }
+    // The value of a cell on the current page: ERSP in dB or percent, or ITC.
+    double tfrValue(const EEG::ConditionTfr &c, size_t r, size_t q, size_t j) const {
+        if (r >= c.power.size() || c.power[r].empty()) return NAN;
+        const size_t cell = q * tfrTimes.size() + j;
+        if (erspPage == "itc") return c.itc[r][cell];
+        return EEG::erspValue(c.power[r][cell], c.baseline[r][q], erspScale == "percent");
+    }
+    // Colour limit over the tiles shown: ITC from 0 to its largest value, the ERSP symmetric about 0
+    // at the 98th percentile of |value|, each rounded up to 1, 2 or 5 × 10^k.
+    double tfrLimit(const std::vector<TfrTile> &tiles) const {
+        std::vector<double> values;
+        for (const auto &t : tiles) {
+            const auto &c = tfrResults[t.condition];
+            for (size_t q = 0; q < tfrFreqs.size(); ++q) {
+                for (size_t j = 0; j < tfrTimes.size(); ++j) {
+                    const double v = tfrValue(c, t.row, q, j);
+                    if (std::isfinite(v)) values.push_back(std::abs(v));
+                }
+            }
+        }
+        if (values.empty()) return 1;
+        if (erspPage == "itc") return std::min(1.0, niceCeiling(*std::max_element(values.begin(), values.end())));
+        const auto at = values.begin() + long(std::min(values.size() - 1, size_t(0.98 * double(values.size()))));
+        std::nth_element(values.begin(), at, values.end());
+        return niceCeiling(*at);
+    }
+    EEG::Color tfrColor(double v, double limit) const {
+        return erspPage == "itc" ? waterfallColor(v / limit, false) : waterfallColor(0.5 + 0.5 * v / limit, true);
+    }
+    void drawTfrTile(const TfrTile &t, double limit, bool axes) {
+        auto ctx = context.get();
+        const auto s = tfrSpec();
+        const double x0 = t.x0 + (axes ? 40 : 0), x1 = t.x1, y0 = t.y0 + (axes ? 0 : 16), y1 = t.y1 - (axes ? 22 : 0);
+        const auto &c = tfrResults[t.condition];
+        const size_t nf = tfrFreqs.size(), nt = tfrTimes.size();
+        ctx->fillColor(.85, .90, .92, 1);
+        const std::string name = rows[t.row].label + "  ·  " + c.name;
+        if (!axes) ctx->text(t.x0 + 2, t.y0 + 12, name, true);
+        if (x1 <= x0 + 2 || y1 <= y0 + 2 || !nf || !nt) return;
+        if (t.row < c.power.size() && !c.power[t.row].empty()) {
+            const int pw = std::max(1, int(std::lround((x1 - x0) * pixelScale)));
+            const int ph = std::max(1, int(std::lround((y1 - y0) * pixelScale)));
+            std::vector<uint8_t> pixels(size_t(pw) * size_t(ph) * 4);
+            for (int y = 0; y < ph; ++y) {
+                const size_t q = std::min(nf - 1, size_t((double(ph - y) - .5) / ph * double(nf)));
+                for (int x = 0; x < pw; ++x) {
+                    const size_t j = std::min(nt - 1, size_t((x + .5) / pw * double(nt)));
+                    const double v = tfrValue(c, t.row, q, j);
+                    const auto col = std::isfinite(v) ? tfrColor(v, limit) : EEG::Color{.055, .085, .105};
+                    auto *p = pixels.data() + 4 * (size_t(y) * size_t(pw) + size_t(x));
+                    p[0] = uint8_t(255 * std::clamp(col.r, 0., 1.));
+                    p[1] = uint8_t(255 * std::clamp(col.g, 0., 1.));
+                    p[2] = uint8_t(255 * std::clamp(col.b, 0., 1.));
+                    p[3] = 255;
+                }
+            }
+            ctx->image(pixels.data(), pw, ph, x0, y0, x1 - x0, y1 - y0);
+        }
+        // Time spans [times.front() - dt/2, times.back() + dt/2]; frequencies likewise in 1 Hz rows.
+        const double dt = nt > 1 ? tfrTimes[1] - tfrTimes[0] : 1;
+        const double ta = tfrTimes.front() - dt / 2, tb = tfrTimes.back() + dt / 2;
+        const double fa = tfrFreqs.front() - .5, fb = tfrFreqs.back() + .5;
+        auto fx = [&](double v) { return x0 + (x1 - x0) * (v - ta) / (tb - ta); };
+        auto fy = [&](double f) { return y1 - (y1 - y0) * (f - fa) / (fb - fa); };
+        ctx->strokeColor(.16, .22, .25, 1);
+        outline(ctx, x0, y0, x1 - x0, y1 - y0);
+        ctx->stroke();
+        if (ta < 0 && tb > 0) {
+            ctx->strokeColor(.92, .95, .97, .55);
+            line(ctx, fx(0), y0, fx(0), y1);
+            ctx->stroke();
+        }
+        if (!axes) return;
+        ctx->fillColor(.62, .68, .72, 1);
+        ctx->strokeColor(.20, .28, .31, 1);
+        const double fstep = fb - fa > 30 ? 10 : fb - fa > 12 ? 5 : 2;
+        for (double f = std::ceil(fa / fstep) * fstep; f <= fb; f += fstep) {
+            line(ctx, x0 - 4, fy(f), x0, fy(f));
+            const auto text = jst::fmt::format("{:g}", f);
+            ctx->text(x0 - 7 - ctx->textWidth(text, true), fy(f) + 4, text, true);
+        }
+        const double step = majorStep(s.endS - s.startS) / 2;
+        for (double v = std::ceil(s.startS / step - 1e-9) * step; v <= s.endS + 1e-9; v += step) {
+            line(ctx, fx(v), y1, fx(v), y1 + 4);
+            const auto text = jst::fmt::format("{:g}", std::abs(v) < 1e-9 ? 0.0 : v);
+            ctx->text(fx(v) - ctx->textWidth(text, true) / 2, y1 + 16, text, true);
+        }
+        ctx->stroke();
+        ctx->fillColor(.85, .90, .92, 1);
+        ctx->text(x0 + 6, y0 + 16, name, false);
+    }
+    void drawTfr() {
+        auto ctx = context.get();
+        ensureTfr();
+        const auto s = tfrSpec();
+        const bool itc = erspPage == "itc", percent = erspScale == "percent";
+        ctx->fillColor(.85, .90, .92, 1);
+        const std::string rejectText = s.rejectUV > 0 ? jst::fmt::format("reject > {:g} µV p-p", s.rejectUV) : "no rejection";
+        label(ctx, 430, 25,
+              jst::fmt::format("{}  ·  Morlet {:g}–{:g} Hz, {:g} cycles per Hz  ·  {}  ·  {}",
+                               itc ? "Inter-trial coherence" : "ERSP", s.freqMinHz, s.freqMaxHz, s.cyclesPerHz,
+                               filterLabel(), rejectText));
+        auto message = [&](const std::string &text) {
+            ctx->fillColor(.62, .68, .72, 1);
+            label(ctx, left, plotTop + 30, text);
+        };
+        if (tfrJob) return message(jst::fmt::format("Computing wavelets: {}%", int(100 * tfrJob->progress())));
+        if (!tfrError.empty()) return message("Time-frequency not computed: " + tfrError);
+        if (tfrResults.empty()) {
+            return message(epochEvents.empty() ? "No events in this recording."
+                                               : "No markers match Epoch events \"" + epochEvents + "\".");
+        }
+        if (std::none_of(tfrResults.begin(), tfrResults.end(), [](const auto &c) { return c.kept > 0; })) {
+            size_t rejected = 0;
+            for (const auto &c : tfrResults) rejected += c.rejected;
+            return message(rejected ? jst::fmt::format("All {} epochs exceed {:g} µV peak to peak: raise Reject above, or set it "
+                                                       "to 0 to keep every epoch.", rejected, s.rejectUV)
+                                    : "No epoch fits in the recording with half a wavelet on either side.");
+        }
+        const bool noBaseline = std::none_of(tfrResults.begin(), tfrResults.end(), [](const auto &c) {
+            return std::any_of(c.baseline.begin(), c.baseline.end(),
+                               [](const auto &b) { return !b.empty() && std::isfinite(b.front()); });
+        });
+        if (!itc && noBaseline) return message("Set a baseline inside the epoch to see the power change.");
+        // Legend: epochs kept per condition and why the others were not.
+        double lx = left;
+        ctx->fillColor(.85, .90, .92, 1);
+        for (const auto &cond : tfrResults) {
+            std::string text = jst::fmt::format("{}  n {} of {}", cond.name, cond.kept, cond.events);
+            if (cond.rejected) text += jst::fmt::format(", {} rejected", cond.rejected);
+            if (cond.outside) text += jst::fmt::format(", {} at edges or gaps", cond.outside);
+            ctx->text(lx, plotTop, text, true);
+            lx += ctx->textWidth(text, true) + 24;
+        }
+        const auto tiles = tfrTiles();
+        const bool alone = tfrExpanded >= 0 && tiles.size() == 1;
+        const double limit = tfrLimit(tiles);
+        for (const auto &t : tiles) drawTfrTile(t, limit, alone);
+        // Colour bar at the right.
+        const double bx = right - 52, by0 = plotTop + 30, by1 = bottom - 10;
+        for (int i = 0; i < 100; ++i) {
+            const double v = itc ? limit * (i + .5) / 100 : -limit + 2 * limit * (i + .5) / 100;
+            const auto col = tfrColor(v, limit);
+            ctx->fillColor(col.r, col.g, col.b, 1);
+            ctx->fillRect(bx, by1 - (by1 - by0) * (i + 1) / 100, 12, (by1 - by0) / 100 + .5);
+        }
+        ctx->fillColor(.62, .68, .72, 1);
+        const std::string unit = itc ? "" : percent ? " %" : " dB";
+        for (double f : {0.0, 0.5, 1.0}) {
+            const double v = itc ? limit * f : -limit + 2 * limit * f;
+            ctx->text(bx + 16, by1 - (by1 - by0) * f + 4, (itc || f == 0.5 ? jst::fmt::format("{:g}{}", std::abs(v), unit) : jst::fmt::format("{:+g}{}", v, unit)), true);
+        }
+        ctx->text(bx - 6, by0 - 8, itc ? "ITC" : percent ? "% change" : "dB change", true);
+        // Hover: the tile's row and condition, time, frequency and the cell's values.
+        for (const auto &t : tiles) {
+            const double x0 = t.x0 + (alone ? 40 : 0), y0 = t.y0 + (alone ? 0 : 16), y1 = t.y1 - (alone ? 22 : 0);
+            if (mouseX < x0 || mouseX >= t.x1 || mouseY < y0 || mouseY >= y1 || tfrTimes.empty() || tfrFreqs.empty()) continue;
+            const auto &c = tfrResults[t.condition];
+            if (t.row >= c.power.size() || c.power[t.row].empty()) continue;
+            const size_t j = std::min(tfrTimes.size() - 1, size_t((mouseX - x0) / (t.x1 - x0) * double(tfrTimes.size())));
+            const size_t q = std::min(tfrFreqs.size() - 1, size_t((y1 - mouseY) / (y1 - y0) * double(tfrFreqs.size())));
+            const size_t cell = q * tfrTimes.size() + j;
+            const double ersp = EEG::erspValue(c.power[t.row][cell], c.baseline[t.row][q], percent);
+            const std::string text = jst::fmt::format(
+                "{} · {}  {:+.3f} s  {:g} Hz  ·  {}  ·  power {:.3g} µV²  ·  ITC {:.2f}", rows[t.row].label, c.name,
+                tfrTimes[j], tfrFreqs[q],
+                !std::isfinite(ersp) ? std::string("no baseline") : percent ? jst::fmt::format("{:+.0f} %", ersp) : jst::fmt::format("{:+.2f} dB", ersp),
+                c.power[t.row][cell], c.itc[t.row][cell]);
+            ctx->fillColor(0.055, 0.085, 0.105, 1);
+            ctx->fillRect(420, 4, width - 420, 30);
+            ctx->fillColor(.85, .90, .92, 1);
+            label(ctx, 430, 25, text);
+        }
+        ctx->fillColor(.62, .68, .72, 1);
+        const std::string baselineText = s.baselineEndS > s.baselineStartS
+                                             ? jst::fmt::format("baseline {:g} to {:g} s", s.baselineStartS, s.baselineEndS)
+                                             : "no baseline";
+        label(ctx, left, bottom + 28,
+              jst::fmt::format("Time from the event (s)  ·  frequency (Hz)  ·  {}  ·  colours to {}{}{}",
+                               itc ? "phase consistency across epochs, 0 to 1" : baselineText,
+                               itc ? jst::fmt::format("{:g}", limit) : jst::fmt::format("±{:g}{}", limit, unit),
+                               "", tfrNote.empty() ? "" : "  ·  " + tfrNote));
+        const bool noted = !reviewNote.empty() && std::chrono::steady_clock::now() - reviewNoteAt < std::chrono::seconds(4);
+        if (noted) ctx->fillColor(1, .86, .45, 1);
+        label(ctx, left, bottom + 52,
+              noted ? reviewNote
+                    : alone ? "Click or Esc returns to all tiles  ·  E saves power, ERSP and ITC as CSV"
+                            : "Click a tile to expand it  ·  E saves power, ERSP and ITC as CSV");
+    }
+    void clickTfr(double x, double y) {
+        if (tfrExpanded >= 0) {
+            tfrExpanded = -1;
+        } else {
+            const auto tiles = tfrTiles();
+            for (size_t k = 0; k < tiles.size(); ++k) {
+                if (x >= tiles[k].x0 && x < tiles[k].x1 && y >= tiles[k].y0 && y < tiles[k].y1) {
+                    tfrExpanded = int(tiles[k].row * tfrResults.size() + tiles[k].condition);
+                }
+            }
+        }
+        redraw = true;
+    }
+    // E on the time-frequency display: <recording>-ersp.csv, one line per condition, row, frequency
+    // and time with the average power, the ERSP in dB and percent, and the ITC.
+    void exportTfr() {
+        if (tfrJob || tfrResults.empty()) {
+            noteReview(tfrJob ? "The wavelets are still being computed" : "Nothing to save");
+            return;
+        }
+        const auto header = EEG::reviewHeader(sourcePath);
+        const auto path = header.parent_path() / (header.stem().string() + "-ersp.csv");
+        auto temporary = path;
+        temporary += ".tmp";
+        size_t written = 0;
+        {
+            std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                noteReview("Time-frequency not saved: cannot write in " + path.parent_path().string());
+                return;
+            }
+            out << "Condition,Row,N,Rejected,Frequency,Time,Power,dB,Percent,ITC\n";
+            auto number = [](double v) { return std::isfinite(v) ? jst::fmt::format("{:.6g}", v) : std::string(); };
+            for (const auto &cond : tfrResults) {
+                if (!cond.kept) continue;
+                for (size_t r = 0; r < cond.power.size() && r < rows.size(); ++r) {
+                    const auto prefix = EEG::csvField(cond.name) + ',' + EEG::csvField(rows[r].label) + ',' +
+                                        std::to_string(cond.kept) + ',' + std::to_string(cond.rejected) + ',';
+                    for (size_t q = 0; q < tfrFreqs.size(); ++q) {
+                        for (size_t j = 0; j < tfrTimes.size(); ++j, ++written) {
+                            const size_t cell = q * tfrTimes.size() + j;
+                            const double p = cond.power[r][cell], b = cond.baseline[r][q];
+                            out << prefix << jst::fmt::format("{:g}", tfrFreqs[q]) << ',' << jst::fmt::format("{:.6f}", tfrTimes[j])
+                                << ',' << number(p) << ',' << number(EEG::erspValue(p, b, false)) << ','
+                                << number(EEG::erspValue(p, b, true)) << ',' << number(cond.itc[r][cell]) << '\n';
+                        }
+                    }
+                }
+            }
+            if (!out) {
+                noteReview("Time-frequency not saved: cannot write " + temporary.filename().string());
+                return;
+            }
+        }
+        std::error_code error;
+        std::filesystem::rename(temporary, path, error);
+        if (error) noteReview("Time-frequency not saved: " + error.message());
+        else noteReview(jst::fmt::format("Saved {} time-frequency cells to {}", written, path.filename().string()));
+    }
     void drawSummary() {
         auto ctx = context.get();
         ensureEvents();
@@ -3314,6 +3676,10 @@ struct TraceView : Module::Impl, DynamicConfig<Traces>, NativeCpuRuntimeContext,
         }
         if (display == "epochs") {
             drawEpochs();
+            return;
+        }
+        if (display == "ersp") {
+            drawTfr();
             return;
         }
         if (display == "waterfall") {
