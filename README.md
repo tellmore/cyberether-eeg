@@ -32,10 +32,11 @@ The launchers load the bundle for the installed CyberEther version for that sess
 
 ## Try a public EEG recording
 
-Two demos download public PhysioNet recordings, prepare them for CyberEther, and walk through the viewer:
+Three demos download public recordings, prepare them for CyberEther, and walk through the viewer:
 
-- The [motor-imagery demo](examples/physionet/README.md) uses one 64-channel run and shows event markers and the waterfall display.
-- The [sleep demo](examples/hmc-sleep/README.md) uses one scored overnight polysomnogram and shows the hypnogram, stage shading and 30 s paging.
+- The [motor-imagery demo](examples/physionet/README.md) uses one 64-channel PhysioNet run and shows event markers and the waterfall display.
+- The [sleep demo](examples/hmc-sleep/README.md) uses one scored overnight polysomnogram from PhysioNet and shows the hypnogram, stage shading and 30 s paging.
+- The [ERP demo](examples/erp-core/README.md) uses one participant's visual oddball task from ERP CORE and shows the epoch average (the P3 to rare letters) and the time-frequency display, with 35 rare and 160 frequent trials.
 
 For sleep spindles and K-complexes, `tools/dreams_demo.py` converts the [DREAMS](https://zenodo.org/records/2650142) Sleep Spindles and K-complexes Databases (University of Mons TCTS Lab and ULB CHU de Charleroi Sleep Laboratory, CC BY-NC-ND 3.0). The databases are not downloaded by the script: get them from Zenodo, unpack `DatabaseSpindles.rar` and/or `DatabaseKcomplexes.rar`, and run `uv run --script tools/dreams_demo.py PATH/TO/DREAMS` to convert every unpacked database (or pass one database folder). It writes the eight 30-minute spindle excerpts to `recordings/dreams-spindles/` and the ten 30-minute K-complex excerpts to `recordings/dreams-kcomplexes/`, with the central EEG, FP1, O1, both EOG channels and chin EMG. The R&K stages (5 s epochs) become stage markers, and each event scored by expert 1 (all excerpts), expert 2 (spindle excerpts 1–6, K-complex excerpts 1–5) or the authors' automatic detector becomes a span marker named `Spindle E1`, `Spindle E2` or `Spindle auto` (`K-complex E1` and so on), so the Events filter can step through one scorer's events. The licence does not allow redistributing the converted files. `uv run --script tools/score_dreams.py` then scores detections against expert 1, expert 2, their union and their intersection, event by event, beside the experts' agreement with each other: span markers in the excerpts (`--markers NAME`), CSV files (`--csv DIR`), or YASA's detector (`--yasa`). `--database kcomplexes` scores against the K-complexes instead, with `--yasa` running YASA's slow-wave detector; K-complexes are not slow waves, so there recall in N2 is the meaningful number. Events match by intersection over union of at least 0.2 (`--iou`), or with `--match peak` when the detection's peak (a CSV's `NegPeak` or `Peak` column, or else its middle) falls inside the expert's span, widened by `--tolerance` seconds. `--stages N2,N3` restricts scoring to those stages, and `--per-excerpt` adds F1 for each excerpt. To score the viewer's own detectors, write each excerpt's spindle candidates with `build/2.0.0/spindle_detect recordings/dreams-spindles/excerptN.vhdr DIR/excerptN.csv` (add `--slow-waves` for slow waves in YASA's columns, for example on `recordings/dreams-kcomplexes/`) and pass `--csv DIR`.
 
@@ -59,7 +60,7 @@ https://github.com/user-attachments/assets/438f2941-7475-4035-a10b-27c0f5183e6e
 
 
 
-The motor-imagery recording is from Schalk (2009), EEG Motor Movement/Imagery Dataset, version 1.0.0, PhysioNet. [Dataset DOI and license](https://doi.org/10.13026/C28G6P) · The sleep recording is from Alvarez-Estevez and Rijsman (2022), Haaglanden Medisch Centrum sleep staging database, version 1.1, PhysioNet, under CC BY 4.0. [Dataset DOI and license](https://doi.org/10.13026/t79q-fr32)
+The motor-imagery recording is from Schalk (2009), EEG Motor Movement/Imagery Dataset, version 1.0.0, PhysioNet. [Dataset DOI and license](https://doi.org/10.13026/C28G6P) · The sleep recording is from Alvarez-Estevez and Rijsman (2022), Haaglanden Medisch Centrum sleep staging database, version 1.1, PhysioNet, under CC BY 4.0. [Dataset DOI and license](https://doi.org/10.13026/t79q-fr32) · The ERP recording is from Kappenman, Farrens, Zhang, Stewart and Luck (2021), ERP CORE, under CC BY-SA 4.0. [Paper](https://doi.org/10.1016/j.neuroimage.2020.117465) · [Data](https://osf.io/thsqg/)
 
 ## Browse a recording
 
@@ -141,4 +142,4 @@ The viewer retains CoreGraphics/CoreText drawing and Accelerate FFT on Mac. Wind
 
 ## License
 
-MIT; see [LICENSE](LICENSE). The plugin builds against [CyberEther](https://github.com/luigifcruz/CyberEther) (MIT) and its bundled [{fmt}](https://github.com/fmtlib/fmt) (MIT). The demo recording and screenshots come from PhysioNet under the Open Data Commons Attribution License v1.0 (credited above).
+MIT; see [LICENSE](LICENSE). The plugin builds against [CyberEther](https://github.com/luigifcruz/CyberEther) (MIT) and its bundled [{fmt}](https://github.com/fmtlib/fmt) (MIT). The motor-imagery recording and screenshots come from PhysioNet under the Open Data Commons Attribution License v1.0 (credited above). The ERP demo screenshots in `examples/erp-core/` are adapted from ERP CORE data and shared under CC BY-SA 4.0, as credited in that guide.
