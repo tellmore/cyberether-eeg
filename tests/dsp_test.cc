@@ -10,6 +10,7 @@
 #include "../src/review.hh"
 #include "../src/summary.hh"
 #include "../src/averages.hh"
+#include "../src/epochs.hh"
 #include "../src/coupling.hh"
 #include <chrono>
 #include <random>
@@ -669,6 +670,74 @@ int main(int argc, char **argv) {
               "overlapping windows of different lengths are read together");
     } catch (const std::exception &e) {
         check(false, std::string("averages: ") + e.what());
+    }
+    std::cout << "Epoch average\n";
+    try {
+        // MNE's sample grid: round(t * rate) at each end, both included; baseline times within the interval.
+        const EpochSpec spec{-0.2, 0.8, -0.2, 0, 150};
+        check(spec.first(250) == -50 && spec.last(250) == 200 && spec.size(250) == 251, "epoch samples as MNE");
+        check(spec.baseline(250) == std::pair<size_t, size_t>{0, 51}, "baseline from -0.2 s to 0 s, both included");
+        check((EpochSpec{-0.2, 0.8, 0, 0, 0}.baseline(250) == std::pair<size_t, size_t>{50, 51}) &&
+                  (EpochSpec{-0.2, 0.8, 1, 2, 0}.baseline(250) == std::pair<size_t, size_t>{0, 0}),
+              "a one-sample baseline, and none outside the epoch");
+        std::vector<double> x{1, 3, 5, 7};
+        subtractBaseline(x, {0, 2});
+        check(x == std::vector<double>{-1, 1, 3, 5}, "the baseline mean is subtracted");
+        Average a, b;
+        a.n = b.n = 1;
+        a.mean = {1, 2};
+        b.mean = {3, 2};
+        const auto gfp = globalFieldPower({a, b});
+        check(gfp.size() == 2 && near(gfp[0], 1, 1e-12) && near(gfp[1], 0, 1e-12), "GFP is the SD over rows (population)");
+        // The 100 Hz ramp recording again: channel A is the frame number and B is 1, read as A-B. An
+        // epoch of -0.1..0.1 s at frame 500 holds 489..509 (A-B); baseline -0.1..0 removes its first
+        // eleven samples' mean (494), leaving -5..15, the same for every epoch of a ramp.
+        auto dir = std::filesystem::temp_directory_path() / "eeg-epoch-test";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        std::ofstream(dir / "ramp.vhdr", std::ios::binary)
+            << "Brain Vision Data Exchange Header File Version 1.0\n[Common Infos]\nCodepage=UTF-8\nDataFile=ramp.eeg\n"
+            << "MarkerFile=ramp.vmrk\nDataFormat=BINARY\nDataOrientation=MULTIPLEXED\nNumberOfChannels=2\n"
+            << "SamplingInterval=10000\n[Binary Infos]\nBinaryFormat=IEEE_FLOAT_32\n[Channel Infos]\nCh1=A,,1,µV\nCh2=B,,1,µV\n";
+        std::ofstream(dir / "ramp.vmrk", std::ios::binary)
+            << "Brain Vision Data Exchange Marker File, Version 1.0\n[Common Infos]\nCodepage=UTF-8\n"
+            << "DataFile=ramp.eeg\n[Marker Infos]\n";
+        {
+            std::ofstream data(dir / "ramp.eeg", std::ios::binary);
+            for (int f = 0; f < 3000; ++f) {
+                const float pair[2] = {float(f), 1.0f};
+                data.write(reinterpret_cast<const char *>(pair), sizeof pair);
+            }
+        }
+        RowSpec row;
+        row.label = "A-B";
+        row.terms = {{0, 1.0}, {1, -1.0}};
+        auto run = [&](EpochSpec s, std::vector<EpochCondition> conditions) {
+            EpochJob job((dir / "ramp.vhdr").string(), {row}, {}, {FilterSpec{}}, {true}, std::move(conditions), s);
+            while (!job.finished()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (!job.error().empty()) throw std::runtime_error("epoch job: " + job.error());
+            return job.results();
+        };
+        auto results = run({-0.1, 0.1, -0.1, 0, 0}, {{"near", {500, 520}}, {"edges", {5, 2995, 1500}}});
+        check(results.size() == 2 && results[0].kept == 2 && results[0].rows[0].mean.size() == 21 &&
+                  near(results[0].rows[0].mean.front(), -5, 1e-9) && near(results[0].rows[0].mean.back(), 15, 1e-9) &&
+                  near(results[0].rows[0].sd[3], 0, 1e-9),
+              "epochs of a derivation, baseline-corrected and averaged");
+        check(results[1].events == 3 && results[1].kept == 1 && results[1].outside == 2,
+              "epochs that leave the recording are dropped, as in MNE");
+        results = run({-0.1, 0.1, 0, 0, 15}, {{"ramp", {500, 700}}});
+        check(results[0].kept == 0 && results[0].rejected == 2, "epochs above the peak-to-peak limit are rejected");
+        results = run({-0.1, 0.1, 0, 0, 25}, {{"ramp", {500, 700}}});
+        check(results[0].kept == 2 && results[0].rejected == 0 && near(results[0].rows[0].mean[10], 0, 1e-9),
+              "epochs within the limit are kept; a one-sample baseline zeroes the event");
+        // Unequal epochs: the mean, sample SD and standard error over epochs.
+        row.terms = {{0, 1.0}};
+        results = run({0, 0, 1, 1, 0}, {{"two", {100, 300}}}); // baseline outside: none
+        check(results[0].kept == 2 && near(results[0].rows[0].mean[0], 200, 1e-9) &&
+                  near(results[0].rows[0].sd[0], std::sqrt(20000.0), 1e-6) && near(results[0].rows[0].sem[0], 100, 1e-6),
+              "the average's mean, SD and standard error over epochs");
+    } catch (const std::exception &e) {
+        check(false, std::string("epochs: ") + e.what());
     }
     std::cout << "Spindle job (whole-recording pass)\n";
     try {
