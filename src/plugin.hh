@@ -38,6 +38,10 @@ struct TraceControls {
     F64 epochStart = -0.2, epochEnd = 0.8, baselineStart = -0.2, baselineEnd = 0;
     F64 rejectUV = 150;
     std::string epochPage = "rows";
+    F64 erspStart = -1, erspEnd = 4, erspBaselineStart = -1, erspBaselineEnd = 0;
+    F64 freqMinHz = 2, freqMaxHz = 40, cyclesPerHz = 0.5;
+    std::string erspScale = "db";
+    std::string erspPage = "ersp";
 };
 namespace Blocks {
 struct BrainVision : Block::Config, RecordingControls {
@@ -56,7 +60,8 @@ struct Traces : Block::Config, TraceControls {
                      notch, events, display, maxHz, bandGuides,
                      estimator, scale, montage, eogSpanUV, emgSpanUV, negativeUp, overview, hypnogram, spindles,
                      slowWaves, summaryEvents, summaryStage, summaryPage, epochEvents, epochStart, epochEnd,
-                     baselineStart, baselineEnd, rejectUV, epochPage);
+                     baselineStart, baselineEnd, rejectUV, epochPage, erspStart, erspEnd, erspBaselineStart,
+                     erspBaselineEnd, freqMinHz, freqMaxHz, cyclesPerHz, erspScale, erspPage);
     JST_BLOCK_DESCRIPTION("EEG Trace View", "Stacked EEG waveforms and recording events.",
                           "Select channels in display order. Expand the view and hover for calibrated "
                           "sample values. Each row spans the configured voltage range.")
@@ -73,7 +78,8 @@ struct Traces : Module::Config, TraceControls {
                       notch, events, display, maxHz, bandGuides,
                       estimator, scale, montage, eogSpanUV, emgSpanUV, negativeUp, overview, hypnogram, spindles,
                      slowWaves, summaryEvents, summaryStage, summaryPage, epochEvents, epochStart, epochEnd,
-                     baselineStart, baselineEnd, rejectUV, epochPage);
+                     baselineStart, baselineEnd, rejectUV, epochPage, erspStart, erspEnd, erspBaselineStart,
+                     erspBaselineEnd, freqMinHz, freqMaxHz, cyclesPerHz, erspScale, erspPage);
 };
 } // namespace Modules
 } // namespace Jetstream

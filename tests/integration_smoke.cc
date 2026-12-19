@@ -544,8 +544,48 @@ int main(int argc, char** argv) try {
         ok(graph->blockReconfigure("traces", {{"epochPage",std::string("butterfly")}}), "butterfly page");
         for(int i=0;i<4;++i) ok(instance->present(),"present butterfly");
         capture("-butterfly");
+        // Time-frequency on the same epochs (-0.5 to 1 s, baseline -0.5 to -0.1 s, 2-20 Hz): the same
+        // epochs are kept, and S  1's peak at 300 ms on Pz is phase-locked and above the baseline at
+        // 3 Hz, unlike the baseline itself.
+        ok(graph->blockReconfigure("traces", {{"display",std::string("ersp")},{"erspStart",F64{-0.5}},{"erspEnd",F64{1}},
+                                              {"erspBaselineStart",F64{-0.5}},{"erspBaselineEnd",F64{-0.1}},
+                                              {"freqMaxHz",F64{20}}}), "time-frequency");
+        for(int i=0;i<40;++i){ ok(instance->present(),"present time-frequency"); std::this_thread::sleep_for(std::chrono::milliseconds(25)); }
+        const auto erspCsv=folder/"synthetic-erp-ersp.csv";
+        std::filesystem::remove(erspCsv);
+        key(KeyCode::E);
+        std::map<std::string,std::pair<int,int>> tfrCounts;
+        std::map<std::string,std::vector<std::array<double,4>>> cells; // "condition|row|Hz" -> (time, dB, percent, ITC)
+        {
+            std::ifstream in(erspCsv);
+            std::string line;
+            std::getline(in, line);
+            require(line=="Condition,Row,N,Rejected,Frequency,Time,Power,dB,Percent,ITC", "time-frequency CSV header");
+            while(std::getline(in, line)){
+                std::vector<std::string> f;
+                std::stringstream fields(line);
+                for(std::string x; std::getline(fields, x, ',');) f.push_back(x);
+                if(f.size()<10) continue;
+                tfrCounts[f[0]]={std::stoi(f[2]),std::stoi(f[3])};
+                cells[f[0]+"|"+f[1]+"|"+f[4]].push_back({std::stod(f[5]),std::stod(f[7]),std::stod(f[8]),std::stod(f[9])});
+            }
+        }
+        require(tfrCounts==counts, "time-frequency keeps and rejects the same epochs");
+        require(cells.size()==2*2*19 && std::abs(cells["S  1|Pz|3"].front()[0]+0.5)<0.013, "19 frequencies per row and condition from -0.5 s");
+        auto at=[&](const std::string& curve,double t){
+            const auto& c=cells[curve];
+            return *std::min_element(c.begin(),c.end(),[&](auto a,auto b){ return std::abs(a[0]-t)<std::abs(b[0]-t); });
+        };
+        const auto peak=at("S  1|Pz|3",0.3), before=at("S  1|Pz|3",-0.3);
+        require(peak[3]>0.7 && peak[3]>before[3]+0.3, "the 300 ms peak is phase-locked at 3 Hz");
+        require(peak[1]>3 && std::abs(peak[2]-100*(std::pow(10,peak[1]/10)-1))<0.5, "and above the baseline power, in dB and percent");
+        capture("-ersp");
+        ok(graph->blockReconfigure("traces", {{"erspPage",std::string("itc")}}), "ITC page");
+        for(int i=0;i<4;++i) ok(instance->present(),"present ITC");
+        capture("-itc");
         ok(graph->blockReconfigure("traces", {{"display",std::string("traces")},{"epochPage",std::string("rows")},
-                                              {"channels",savedChannels},{"filter",savedFilter}}), "back to traces");
+                                              {"erspPage",std::string("ersp")},{"channels",savedChannels},
+                                              {"filter",savedFilter}}), "back to traces");
         ok(graph->blockReconfigure("recording", {{"filepath",std::string(argv[3])}}), "reopen synthetic recording");
         compute();
         tensor=state("recording").outputs.at("signal").tensor;
@@ -575,7 +615,7 @@ int main(int argc, char** argv) try {
     require(std::any_cast<U64>(tensor.attribute("eegFirstFrame"))==10000, "resized overview click centres the window");
     ok(instance->stop(), "stop");
     ok(instance->destroy(), "destroy");
-    std::cout << "PASS: plugin, calibration, traces, event timing, hypnogram, spindle candidates, slow oscillations, event review, added events, sleep event summary and averages, epoch average, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
+    std::cout << "PASS: plugin, calibration, traces, event timing, hypnogram, spindle candidates, slow oscillations, event review, added events, sleep event summary and averages, epoch average, time-frequency, waterfall peak, grid clicks, seek, play/pause, channel selection, EOF, HiDPI resize.\n";
 #ifdef _WIN32
     // CyberEther 2.0.0 destroys its Vulkan backend in jetstream.dll's DLL shutdown, after the NVIDIA
     // driver has detached, and crashes with 0xC0000005. Everything above has already been torn down

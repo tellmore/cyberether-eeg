@@ -65,7 +65,8 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
             "display", "Display",
             "Traces over time, a time-frequency waterfall, averaged power spectra (PSD) of the "
             "displayed rows over the window, a whole-night summary of the spindles and slow "
-            "oscillations, or the average of the rows around events (event-related potentials).",
+            "oscillations, the average of the rows around events (event-related potentials), or their "
+            "time-frequency power change and phase locking around events (ERSP and ITC).",
             {{"type", "dropdown"},
              {"options", Parser::Sequence{
                              Parser::Map{{"label", "Traces"}, {"value", "traces"}},
@@ -73,6 +74,7 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
                              Parser::Map{{"label", "Power spectrum (PSD)"}, {"value", "psd"}},
                              Parser::Map{{"label", "Sleep event summary"}, {"value", "summary"}},
                              Parser::Map{{"label", "Epoch average (ERP)"}, {"value", "epochs"}},
+                             Parser::Map{{"label", "Time-frequency (ERSP / ITC)"}, {"value", "ersp"}},
                          }}}));
         if (candidate()->display == "traces") {
             JST_CHECK(defineInterfaceConfig(
@@ -132,6 +134,57 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
                                  Parser::Map{{"label", "N1"}, {"value", "n1"}},
                                  Parser::Map{{"label", "All stages searched"}, {"value", "all"}},
                              }}}));
+        }
+        if (candidate()->display == "ersp") {
+            JST_CHECK(defineInterfaceConfig(
+                "erspPage", "Page",
+                "Event-related spectral perturbation: power against the baseline; or inter-trial "
+                "coherence: how consistent the phase is across epochs (0 to 1). Click a tile to expand it.",
+                {{"type", "dropdown"},
+                 {"options", Parser::Sequence{
+                                 Parser::Map{{"label", "ERSP (power change)"}, {"value", "ersp"}},
+                                 Parser::Map{{"label", "ITC (phase locking)"}, {"value", "itc"}},
+                             }}}));
+            if (candidate()->erspPage == "ersp") {
+                JST_CHECK(defineInterfaceConfig(
+                    "erspScale", "Power change",
+                    "Power against its mean over the baseline: dB (10·log10 of the ratio) or percent change.",
+                    {{"type", "dropdown"},
+                     {"options", Parser::Sequence{
+                                     Parser::Map{{"label", "dB"}, {"value", "db"}},
+                                     Parser::Map{{"label", "Percent"}, {"value", "percent"}},
+                                 }}}));
+            }
+            JST_CHECK(defineInterfaceConfig(
+                "epochEvents", "Epoch events",
+                "Comma-separated marker types or descriptions, e.g. S  1,S  2 or T1,T2; each label is a "
+                "condition. Empty takes every marker except sleep stages and segments.",
+                {{"type", "text"}}));
+            JST_CHECK(defineInterfaceConfig("erspStart", "Epoch start", "Start of each epoch relative to its event.",
+                                            {{"type", "float"}, {"precision", 3}, {"unit", "s"}}));
+            JST_CHECK(defineInterfaceConfig("erspEnd", "Epoch end", "End of each epoch relative to its event.",
+                                            {{"type", "float"}, {"precision", 3}, {"unit", "s"}}));
+            JST_CHECK(defineInterfaceConfig("erspBaselineStart", "Baseline start",
+                                            "Start of the interval whose mean power is the reference.",
+                                            {{"type", "float"}, {"precision", 3}, {"unit", "s"}}));
+            JST_CHECK(defineInterfaceConfig("erspBaselineEnd", "Baseline end",
+                                            "End of the baseline interval.",
+                                            {{"type", "float"}, {"precision", 3}, {"unit", "s"}}));
+            JST_CHECK(defineInterfaceConfig("freqMinHz", "Lowest frequency",
+                                            "Lowest wavelet frequency; frequencies step by 1 Hz.",
+                                            {{"type", "float"}, {"precision", 1}, {"unit", "Hz"}}));
+            JST_CHECK(defineInterfaceConfig("freqMaxHz", "Highest frequency", "Highest wavelet frequency.",
+                                            {{"type", "float"}, {"precision", 1}, {"unit", "Hz"}}));
+            JST_CHECK(defineInterfaceConfig(
+                "cyclesPerHz", "Cycles per Hz",
+                "Wavelet cycles per Hz of its frequency (0.5: n_cycles = f / 2, as in MNE's tutorials). "
+                "More cycles sharpen frequency and blur time.",
+                {{"type", "float"}, {"precision", 2}}));
+            JST_CHECK(defineInterfaceConfig(
+                "rejectUV", "Reject above",
+                "Drop an epoch when any EEG row's peak-to-peak amplitude in it exceeds this, as MNE's "
+                "reject. 0 keeps every epoch.",
+                {{"type", "float"}, {"precision", 0}, {"unit", "µV"}}));
         }
         if (candidate()->display == "epochs") {
             JST_CHECK(defineInterfaceConfig(
@@ -223,7 +276,7 @@ struct TracesBlock : Block::Impl, DynamicConfig<Traces> {
                                         {{"type", "bool"}}));
         JST_CHECK(defineInterfaceConfig(
             "filter", "Display filter",
-            "Zero-phase filtering of the traces and epoch averages. Sleep uses 0.3–35 Hz for EEG/EOG and 10–100 Hz "
+            "Zero-phase filtering of the traces, epoch averages and time-frequency displays. Sleep uses 0.3–35 Hz for EEG/EOG and 10–100 Hz "
             "for EMG; Motor imagery keeps the 8–30 Hz mu and beta rhythms. Readouts and the output "
             "tensor stay raw.",
             {{"type", "dropdown"},

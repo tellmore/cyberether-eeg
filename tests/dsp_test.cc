@@ -11,6 +11,7 @@
 #include "../src/summary.hh"
 #include "../src/averages.hh"
 #include "../src/epochs.hh"
+#include "../src/tfr.hh"
 #include "../src/coupling.hh"
 #include <chrono>
 #include <random>
@@ -738,6 +739,118 @@ int main(int argc, char **argv) {
               "the average's mean, SD and standard error over epochs");
     } catch (const std::exception &e) {
         check(false, std::string("epochs: ") + e.what());
+    }
+    std::cout << "Time-frequency (ERSP / ITC)\n";
+    try {
+        // MNE's morlet(sfreq, [f], n_cycles, zero_mean=True): length, centre and an off-centre value, norm.
+        const auto w = morletWavelet(250, 10, 5);
+        check(w.size() == 199 && near(w[99].real(), 0.23815562412970154, 1e-12) && near(w[99].imag(), 0, 1e-12) &&
+                  near(w[110].real(), -0.19004494279420792, 1e-12) && near(w[110].imag(), 0.07524381419655796, 1e-12),
+              "a Morlet wavelet as MNE's (250 Hz, 10 Hz, 5 cycles)");
+        const auto v = morletWavelet(160, 2, 1);
+        double norm = 0;
+        for (auto x : v) norm += std::norm(x);
+        check(v.size() == 127 && near(v[63].real(), 0.1800686361862286, 1e-12) &&
+                  near(v[74].imag(), 0.23960529862344357, 1e-12) && near(norm, 2, 1e-12),
+              "a one-cycle 2 Hz wavelet with MNE's zero-mean offset, norm sqrt(2)");
+        TfrSpec spec;
+        check(spec.frequencies(160).size() == 39 && spec.frequencies(160).front() == 2 && spec.frequencies(160).back() == 40 &&
+                  spec.frequencies(60).back() == 29,
+              "wavelet frequencies in 1 Hz steps below Nyquist");
+        check(spec.step(160) == 2 && spec.step(1000) == 10, "about 100 output samples per second");
+        check(near(erspValue(2, 1, false), 10 * std::log10(2.0), 1e-12) && near(erspValue(2, 1, true), 100, 1e-12) &&
+                  std::isnan(erspValue(2, 0, false)),
+              "ERSP in dB and percent against the baseline");
+        // A 250 Hz recording: noise (SD 5) with a 20 µV 10 Hz burst from 0.2 to 0.6 s after each event,
+        // always in the same phase. The job's FFT convolution must equal a direct convolution of each
+        // padded epoch; the burst is phase-locked (ITC near 1) and far above the baseline power.
+        const double rate = 250;
+        std::vector<double> data(size_t(40 * rate));
+        std::mt19937 rng(5);
+        std::normal_distribution<double> noise(0, 5);
+        std::vector<uint64_t> onsets{75}; // 0.3 s: too close to the start
+        for (double t = 2; t < 38; t += 3) onsets.push_back(uint64_t(t * rate));
+        for (auto &x : data) x = noise(rng);
+        for (uint64_t o : onsets) {
+            for (size_t i = size_t(0.2 * rate); i < size_t(0.6 * rate); ++i) {
+                data[o + i] += 20 * std::sin(2 * std::numbers::pi * 10 * double(i) / rate);
+            }
+        }
+        auto dir = std::filesystem::temp_directory_path() / "eeg-tfr-test";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        std::ofstream(dir / "burst.vhdr", std::ios::binary)
+            << "Brain Vision Data Exchange Header File Version 1.0\n[Common Infos]\nCodepage=UTF-8\nDataFile=burst.eeg\n"
+            << "MarkerFile=burst.vmrk\nDataFormat=BINARY\nDataOrientation=MULTIPLEXED\nNumberOfChannels=1\n"
+            << "SamplingInterval=4000\n[Binary Infos]\nBinaryFormat=IEEE_FLOAT_32\n[Channel Infos]\nCh1=Cz,,1,µV\n";
+        std::ofstream(dir / "burst.vmrk", std::ios::binary)
+            << "Brain Vision Data Exchange Marker File, Version 1.0\n[Common Infos]\nCodepage=UTF-8\n"
+            << "DataFile=burst.eeg\n[Marker Infos]\n";
+        {
+            std::ofstream out(dir / "burst.eeg", std::ios::binary);
+            for (double x : data) {
+                const float f = float(x);
+                out.write(reinterpret_cast<const char *>(&f), sizeof f);
+            }
+        }
+        RowSpec row;
+        row.label = "Cz";
+        row.terms = {{0, 1.0}};
+        spec.startS = -0.5;
+        spec.endS = 1.0;
+        spec.baselineStartS = -0.5;
+        spec.baselineEndS = -0.1;
+        spec.rejectUV = 0;
+        spec.freqMinHz = 6;
+        spec.freqMaxHz = 14;
+        TfrJob job((dir / "burst.vhdr").string(), {row}, {}, {FilterSpec{}}, {true}, {{"burst", onsets}}, spec);
+        while (!job.finished()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (!job.error().empty()) throw std::runtime_error("tfr job: " + job.error());
+        const auto results = job.results();
+        const auto freqs = job.frequencies(), times = job.times();
+        const auto &r = results.at(0);
+        check(r.events == 13 && r.kept == 12 && r.outside == 1, "epochs without half a wavelet of data are dropped");
+        // step(250) = 3: times on multiples of 12 ms from the event, from -0.5 s (sample -125 is not one; -123 is).
+        check(freqs.size() == 9 && !times.empty() && near(times.front(), -0.492, 1e-9) &&
+                  std::find_if(times.begin(), times.end(), [](double t) { return std::abs(t) < 1e-12; }) != times.end(),
+              "output times on multiples of the step, including the event");
+        // Direct convolution, as MNE's np.convolve(x, w, "same"), over every kept epoch.
+        double worstPower = 0, worstItc = 0;
+        for (size_t q = 0; q < freqs.size(); ++q) {
+            const auto wq = morletWavelet(rate, freqs[q], spec.cyclesPerHz * freqs[q]);
+            const long h = long(wq.size() / 2);
+            for (size_t j = 0; j < times.size(); j += 7) {
+                const int64_t at = std::llround(times[j] * rate);
+                double power = 0;
+                std::complex<double> phase = 0;
+                for (size_t e = 1; e < onsets.size(); ++e) {
+                    std::complex<double> y = 0;
+                    for (long k = -h; k <= h; ++k) y += wq[size_t(k + h)] * data[size_t(int64_t(onsets[e]) + at - k)];
+                    power += std::norm(y);
+                    phase += y / std::abs(y);
+                }
+                power /= 12;
+                const double itc = std::abs(phase) / 12;
+                const size_t cell = q * times.size() + j;
+                worstPower = std::max(worstPower, std::abs(r.power[0][cell] - power) / power);
+                worstItc = std::max(worstItc, std::abs(r.itc[0][cell] - itc));
+            }
+        }
+        check(worstPower < 1e-4 && worstItc < 1e-4, "power and ITC equal a direct convolution of each epoch");
+        auto cell = [&](double f, double t) {
+            const size_t q = size_t(std::find(freqs.begin(), freqs.end(), f) - freqs.begin());
+            size_t j = 0;
+            for (size_t i = 0; i < times.size(); ++i) if (std::abs(times[i] - t) < std::abs(times[j] - t)) j = i;
+            return std::pair{q, j};
+        };
+        const auto [q10, jb] = cell(10, 0.4);
+        const auto [qb, jbase] = cell(10, -0.3);
+        check(r.itc[0][q10 * times.size() + jb] > 0.95 && r.itc[0][qb * times.size() + jbase] < 0.7,
+              "the burst is phase-locked; the baseline noise is not");
+        check(erspValue(r.power[0][q10 * times.size() + jb], r.baseline[0][q10], false) > 10,
+              "the burst's power is more than 10 dB above the baseline");
+    } catch (const std::exception &e) {
+        check(false, std::string("time-frequency: ") + e.what());
     }
     std::cout << "Spindle job (whole-recording pass)\n";
     try {
