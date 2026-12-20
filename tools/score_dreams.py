@@ -26,6 +26,11 @@ Detections to score (any number; the authors' automatic detections are scored wh
   --yasa           run YASA on the central channel with its default thresholds: spindles_detect, or
                    sw_detect for K-complexes (no hypnogram; use --stages to restrict)
 
+Expert 1 scored spindles only in the first 1,000 s of each 30-minute excerpt (the last mark starts before
+996 s), so spindle scoring keeps only events, reference or detected, centred before --until (default 1000 s
+for spindles; 0 scores whole excerpts, as for K-complexes, where expert 1 covers the full excerpt).
+Otherwise every spindle after 1,000 s would count as a false positive against expert 1.
+
 K-complexes are not slow waves: against them, recall (in N2) is the meaningful number, since every N3 slow
 wave a detector finds counts as a false positive.
 """
@@ -48,10 +53,14 @@ parser.add_argument("--iou", type=float, default=0.2, help="minimum IoU for a ma
 parser.add_argument("--tolerance", type=float, default=0.0, help="--match peak: seconds added to each side")
 parser.add_argument("--stages", help="score only spindles centred in these stages, e.g. N2,N3 "
                                      "(R&K S3 and S4 count as N3)")
+parser.add_argument("--until", type=float, help="score only events centred before this time, in seconds "
+                                                 "(default 1000 for spindles, 0 for K-complexes: no limit)")
 parser.add_argument("--per-excerpt", action="store_true", help="also print F1 for every excerpt")
 args = parser.parse_args()
 kind, count = {"spindles": ("Spindle", 8), "kcomplexes": ("K-complex", 10)}[args.database]
 excerpts = range(1, count + 1)
+if args.until is None:
+    args.until = 1000.0 if args.database == "spindles" else 0.0
 args.recordings = args.recordings or root / "recordings" / f"dreams-{args.database}"
 if not (args.recordings / "excerpt1.vmrk").exists():
     parser.error(f"No excerpt1.vmrk in {args.recordings}: run tools/dreams_demo.py first.")
@@ -142,6 +151,14 @@ def stage_filter(spans, stages, peaks=None):
     return spans[keep], None if peaks is None else peaks[keep]
 
 
+def scored_span(spans, peaks=None):
+    """Spans (and their peaks) centred before --until, the part of each excerpt expert 1 scored."""
+    if not args.until or not len(spans):
+        return spans, peaks
+    keep = spans.mean(axis=1) < args.until
+    return spans[keep], None if peaks is None else peaks[keep]
+
+
 def yasa_events(i, rate, channel):
     import mne
     import yasa
@@ -201,7 +218,7 @@ for i in excerpts:
     sets = {"E1": e1}
     if e2 is not None:
         sets.update(E2=e2, union=union(e1, e2), intersection=intersection(e1, e2))
-    sets = {name: stage_filter(spans, stages)[0] for name, spans in sets.items()}
+    sets = {name: scored_span(stage_filter(spans, stages)[0])[0] for name, spans in sets.items()}
     for start, end in e1:
         stage = stage_at(stages, (start + end) / 2) or "?"
         stage_counts[stage] = stage_counts.get(stage, 0) + 1
@@ -221,7 +238,7 @@ for i in excerpts:
                 detected, peaks = csv_events(value, i)
             else:
                 detected, peaks = yasa_events(i, rate, channel)
-            detected, peaks = stage_filter(detected, stages, peaks)
+            detected, peaks = scored_span(*stage_filter(detected, stages, peaks))
             scored = sets
         for ref, spans in scored.items():
             hits, errors = match(spans, detected, peaks)
@@ -243,7 +260,8 @@ def scores(tp, detected, reference):
 
 rule = (f"IoU >= {args.iou:g}" if args.match == "iou" else
         "peak inside the reference" + (f" ± {args.tolerance:g} s" if args.tolerance else ""))
-print(f"Matching: {rule}" + (f", events centred in {args.stages}" if args.stages else ", all stages"))
+print(f"Matching: {rule}" + (f", events centred in {args.stages}" if args.stages else ", all stages")
+      + (f", first {args.until:g} s of each excerpt" if args.until else ", whole excerpts"))
 print("\n".join(summary))
 print(f"{kind} E1 by stage (all, before --stages): " + ", ".join(f"{k} {v}" for k, v in sorted(stage_counts.items())))
 print()
