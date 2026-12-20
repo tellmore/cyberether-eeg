@@ -49,7 +49,7 @@ For sleep spindles and K-complexes, `tools/dreams_demo.py` converts the [DREAMS]
 
 ## Viewer videos
 
-The first two clips show subject 001, run 04 from PhysioNet’s EEG Motor Movement/Imagery Dataset, played in real time; the third tours a scored night. They are rendered frame by frame from the plot surface CyberEther displays.
+The first two clips show subject 001, run 04 from PhysioNet’s EEG Motor Movement/Imagery Dataset, played in real time; the third tours a scored night, the fourth reviews its sleep spindles, and the fifth steps through the ERP displays. They are rendered frame by frame from the plot surface CyberEther displays.
 
 **Traces:** C3, Cz and C4 play from 0 to 15 seconds with the Motor imagery display filter (8–30 Hz) at 100 µV per row, so the sensorimotor mu and beta rhythms fill each row without slow drift. Task periods are shaded by condition (T0 rest, T1 left-fist and T2 right-fist imagery) as they scroll past. The box in the whole-run spectrogram overview above follows the current window.
 
@@ -61,11 +61,15 @@ https://github.com/user-attachments/assets/5e077b25-8aa6-4004-8239-32b6a419dddb
 
 **Hypnogram:** subject SN001 of the HMC Sleep Staging database, a 7-hour night, in 30 s pages with the Sleep display filter at 100 µV per row. The Stages strip under the overview steps through the scored stages; the pointer sweeps along it while the readout gives the time, clock time and stage. Clicking an early deep-sleep block moves the window to an N3 epoch dominated by slow waves, and the arrow key pages on through N2 and back into N3. Clicks then go to a REM period, with rapid eye movements on E1/E2, and to a long awakening in the middle of the night. Each epoch is shaded in its stage colour, and the line under the plot names the stage.
 
-
-
 https://github.com/user-attachments/assets/438f2941-7475-4035-a10b-27c0f5183e6e
 
+**Sleep events:** the same night at 02:15, an N2 page with Spindle candidates (orange) and Slow oscillations (magenta) on and 150 µV per row. Hovering a slow oscillation reads its amplitude and the phase of the spindle riding on it; hovering a spindle reads its duration, frequency and amplitude. **Shift+N** steps to the next spindle, **A** accepts it and **X** rejects the one after it, each moving straight on. **Display → Sleep event summary** then gives the whole night per row, and its **Waveforms** page the averaged spindles and slow oscillations with their coupling phase. The review decisions are only to show the keys, not an expert scoring.
 
+https://github.com/user-attachments/assets/a230e048-51e8-4da1-a3c8-86083355704a
+
+**ERPs:** subject 001 of the ERP CORE P3 task, with the ERP display filter, eight rows from Fz back to Oz, and Epoch average of the Rare and Frequent letters. Clicking Pz expands it; hovering reads both conditions, with the P3 to rare letters peaking near 400 ms, and clicking again returns to all rows. The **Butterfly + GFP** page overlays every row on the global field power. **Display → Time-frequency** shows the ERSP (power change from a −0.5 to −0.1 s baseline, in dB) at Fz, Cz and Pz, and its **ITC** page the phase locking across trials.
+
+https://github.com/user-attachments/assets/53ae2ac4-9ee0-4404-8fd9-bfbc4969ce9f
 
 The motor-imagery recording is from Schalk (2009), EEG Motor Movement/Imagery Dataset, version 1.0.0, PhysioNet. [Dataset DOI and license](https://doi.org/10.13026/C28G6P) · The sleep recording is from Alvarez-Estevez and Rijsman (2022), Haaglanden Medisch Centrum sleep staging database, version 1.1, PhysioNet, under CC BY 4.0. [Dataset DOI and license](https://doi.org/10.13026/t79q-fr32) · The ERP recording is from Kappenman, Farrens, Zhang, Stewart and Luck (2021), ERP CORE, under CC BY-SA 4.0. [Paper](https://doi.org/10.1016/j.neuroimage.2020.117465) · [Data](https://osf.io/thsqg/)
 
